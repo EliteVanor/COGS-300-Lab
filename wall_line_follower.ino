@@ -27,7 +27,24 @@
 //   Only the side ultrasonic runs in line mode, so the control loop stays fast.
 //   All line speeds are scaled by LINE_SLOW.
 //
-// Wheels never reverse (a single-channel encoder cannot tell direction).
+// TOURNAMENT ORDER (phase): line -> wall -> object.
+//   PH_LINE   : start. Line mode and wall mode alternate as before.
+//   PH_WALL   : set the first time line mode hands over to the left wall. Tape no longer starts line mode.
+//   PH_OBJECT : set at the arena entrance and never left. The entrance is white tape, seen while the
+//               left wall is lost, after ARENA_ARM_TICKS of wall following. (Tape seen up to
+//               TAPE_MEMORY_TICKS before the wall ended counts too.)
+//
+// OBJECT MODE (front ultrasonic on a servo at SERVO_PIN: 0 deg = left, 90 = ahead, 180 = right)
+//   OB_ENTER : drive ENTER_TICKS straight into the arena, away from the corridor walls.
+//   OB_SWEEP : survey: stop, sweep the servo +-SERVO_RANGE_DEG and group the readings into objects, spin SPIN_DEG,
+//              sweep again, three times (all 360 degrees, so any start heading works). The BIGGEST object
+//              (width from distance and angular span, cone width removed) of the whole survey is the target.
+//   OB_TURN  : spin in place (encoder ticks), the short way, to face the target (or SPIN_DEG between sweeps).
+//   OB_CHARGE: drive at the object. Every REAIM_TICKS stop, sweep a narrow window and correct the heading (OB_REAIM).
+//   OB_PUSH  : front reads CONTACT_CM or less (or the echo vanishes inside the blind zone): push PUSH_TICKS more.
+//   OB_DONE  : stop.
+//
+// Wall and line mode can reverse only in wall BACKUP. Line mode never reverses.
 // Speeds are in encoder ticks per second. Each wheel is feedforward + PI.
 // Motor A (left) reaches the same speed as motor B (right) at PWM 215 vs 255,
 // so the left feedforward is scaled by 215/255. The PI trims whatever is left over.
@@ -129,6 +146,56 @@ const float SEARCH2_DEG     = 400.0;     // second sweep, the other way (undoes 
 const float LINE_SLOW       = 0.8;       // all line-mode speeds are multiplied by this (0.7 = 30% slower)
 const int   LINE_TO_WALL_LOOPS = 2;      // side wall seen this many line loops in a row -> wall mode
 
+// ---------- Tournament phase ----------
+const bool  SKIP_LINE_SECTION = false;   // true: start in the wall phase (test wall -> object without the line section)
+const bool  START_IN_OBJECT   = false;   // true: start straight in object mode (for the "any heading" demo, place the robot in the arena)
+const float ARENA_ARM_TICKS   = 100.0;   // wall phase travel before white tape can mean "arena entrance"
+const float TAPE_MEMORY_TICKS = 30.0;    // tape seen this recently still counts once the wall is lost
+
+// ---------- Servo (front ultrasonic). Software pulse on A5, so Timer1 and PWM pins 9/10 stay free ----------
+const int   SERVO_PIN       = A5;
+const int   SERVO_MIN_US    = 500;       // pulse for 0 degrees (left)
+const int   SERVO_MAX_US    = 2400;      // pulse for 180 degrees (right)
+const bool  SERVO_HOLD_ALWAYS = false;   // false: no servo pulses in line and wall mode (their timing stays as it was). Set true if the servo drifts there.
+const float SERVO_AHEAD_DEG = 90.0;
+const float SERVO_RANGE_DEG = 80.0;      // sweep +-this around ahead
+const unsigned long SERVO_PERIOD_US = 20000;
+const unsigned long SERVO_FIRST_MS  = 300;   // wait before the first point of a sweep (the servo may travel far)
+const unsigned long SERVO_STEP_MS   = 50;    // wait at each point: servo settles, old echoes die
+const unsigned long STOP_SETTLE_MS  = 300;   // robot coasts to a stop before a sweep
+
+// ---------- Object detection ----------
+const float SWEEP_STEP_DEG  = 5.0;
+const float CONE_DEG        = 20.0;      // beam width of the ultrasonic. Removed from the angular span of an object.
+const float OBJ_MIN_CM      = 6.0;       // readings closer than this are ignored in a sweep
+const float OBJ_MAX_CM      = 100.0;     // readings further than this are ignored (arena walls, room)
+const float CLUSTER_GAP_CM  = 8.0;       // neighbouring readings closer than this belong to one object
+const float OBJ_MIN_WIDTH_CM = 6.0;      // narrower than this is noise. Decoys are NOT rejected here: the survey picks the widest.
+const float OBJ_MAX_WIDTH_CM = 40.0;     // wider than this: a wall, not an object
+const float OBJ_SPREAD_CM   = 10.0;      // distance spread inside one object: more means a slanted wall, not an object
+const int   SURVEY_SWEEPS   = 4;         // sweeps per survey, SPIN_DEG apart: 4 x 90 degrees covers all 360, every bearing within 45 of a window centre
+const unsigned long SWEEP_TIMEOUT_US = 7000;   // about 120 cm
+const float ENTER_TICKS     = 25.0;      // straight run into the arena before the first sweep
+const float OBJ_TURN_TPS    = 35.0;      // wheel speed while spinning to the object
+const float OBJ_TURN_MIN_TPS = 22.0;     // spin speed for the last degrees
+const float TURN_COAST_DEG  = 6.0;       // stop the spin this early, the car coasts a little. The real coast is measured and counted.
+const float TURN_SKIP_DEG   = 3.0;       // smaller corrections are ignored
+const float SPIN_DEG        = 90.0;      // between survey sweeps: spin this far (to the left)
+const float CHARGE_TPS      = 45.0;
+const float REAIM_TICKS     = 15.0;      // charge this far, then check the heading
+const float REAIM_MIN_CM    = 25.0;      // closer than this: no re-aim, just go
+const float REAIM_HALF_DEG  = 25.0;      // re-aim sweep covers +-this
+const float REAIM_TOL_CM    = 25.0;      // re-aim only accepts an object this close to the expected distance
+const float REAIM_DEADBAND_DEG = 5.0;
+const float CONTACT_CM      = 3.0;       // front reading at or below this = touching
+const float BLIND_CM        = 10.0;      // echo lost right after a reading below this = blind zone = touching
+const float PUSH_TICKS      = 20.0;      // push this far after contact
+const float CHARGE_EXTRA_TICKS = 40.0;   // charged this much further than the object distance: give up, sweep again
+const float ENTRY_MASK_DEG  = 70.0;      // behind the robot's entry heading (+-this), the corridor walls are ignored ...
+const float ENTRY_MASK_CM   = 60.0;      // ... when they are closer than this. Set ENTRY_MASK_CM to 0 to switch it off.
+const unsigned long OBJ_STALL_US = 600000;   // charging or pushing with wheels commanded but not turning this long = done
+const unsigned long OBJ_PERIOD_US = 20000;   // control period in object mode (also the servo refresh)
+
 // ===================================================================================================
 // ===================================================================================================
 
@@ -165,6 +232,37 @@ int   searchPhase = 1;
 unsigned long markTicks = 0;
 int   enterCount = 0;
 int   wallCount = 0;              // line mode: side wall readings in a row
+
+// ---------- Phase and object state ----------
+struct Found { bool ok; float leftDeg, dist, width; };
+enum Phase { PH_LINE, PH_WALL, PH_OBJECT };
+Phase phase = START_IN_OBJECT ? PH_OBJECT : SKIP_LINE_SECTION ? PH_WALL : PH_LINE;
+float wallTicks = 0, tapeAge = 1e9;       // wall phase: travel so far, travel since tape was last seen
+
+enum ObjState { OB_ENTER, OB_SWEEP, OB_TURN, OB_CHARGE, OB_REAIM, OB_PUSH, OB_DONE };
+ObjState objState = START_IN_OBJECT ? OB_SWEEP : OB_ENTER, objNext = OB_SWEEP;
+bool  maskOn = false;                     // ignore close echoes behind the entry heading (corridor walls)
+float objHeading = 0;                     // heading relative to the entry heading, degrees left (dead reckoning)
+float surveyStartHeading = 0;
+unsigned long objStallUs = 0;
+float objProgress = 0;                    // travel in the current move (ticks)
+float objTurnTarget = 0, objTurnDone = 0; // degrees, + = left
+unsigned long turnEndTicks = 0;           // ticks (both wheels) when the last spin was stopped
+float turnSign = 0;                       // direction of that spin, 0 = no spin to account for
+float objDist = -1;                       // distance to the target, cm
+float objSinceAim = 0, objTotal = 0, objLastF = -1;
+int   surveyIdx = 0;                      // sweeps done in this survey
+float surveyYaw = 0;                      // heading of the current sweep relative to the survey start, degrees left
+Found surveyBest = {false, 0, 0, 0};      // widest object so far: leftDeg is its bearing from the survey start heading
+int   objPrint = 0;
+
+const int MAX_PTS = 65;                   // 2 * 80 / 2.5 + 1 (room for a finer step)
+float sweepD[MAX_PTS];                    // distance per point, -1 = no echo
+int   sweepN = 0;
+float sweepTop = 0, sweepStep = SWEEP_STEP_DEG;   // point 0 is at sweepTop (degrees left), each next one sweepStep to the right
+bool  sweepFwd = true;
+float servoDeg = SERVO_AHEAD_DEG;
+unsigned long servoUs = 0;
 
 // ---------- Encoder state (ISR writes, loop reads with interrupts off) ----------
 volatile unsigned long lastTickL = 0, lastTickR = 0;
@@ -285,6 +383,7 @@ void enterLineMode() {
 // wallSeen = true when we are leaving because the left wall showed up.
 void exitLineMode(bool wallSeen) {
   lineMode = false;
+  if (wallSeen) { phase = PH_WALL; wallTicks = 0; tapeAge = 1e9; }   // line section is over
   state = FOLLOW;
   haveSide = false;
   dFilt = 0;
@@ -369,6 +468,277 @@ void lineStep(uint8_t ir, float dt) {
   }
 }
 
+// ---------- Servo ----------
+// One pulse at servoDeg. Blocks 0.5 to 2.4 ms. The wheel PI is not affected: it only needs a loop every ~20 ms.
+void servoPulse() {
+  long us = SERVO_MIN_US + (long)((SERVO_MAX_US - SERVO_MIN_US) * servoDeg / 180.0);
+  digitalWrite(SERVO_PIN, HIGH);
+  delayMicroseconds((unsigned int)us);
+  digitalWrite(SERVO_PIN, LOW);
+  servoUs = micros();
+}
+
+// Called once per loop in object mode: keeps the servo holding its angle.
+void servoKeepAlive() {
+  if (micros() - servoUs >= SERVO_PERIOD_US - 1000) servoPulse();
+}
+
+// Pulse at the current angle for ms milliseconds (the robot is not driven meanwhile).
+void holdServo(unsigned long ms) {
+  unsigned long t0 = micros();
+  while (micros() - t0 < ms * 1000UL) { servoPulse(); delay(SERVO_PERIOD_US / 1000 - 2); }
+}
+
+// ---------- Object detection ----------
+float sweepAngle(int i) { return sweepTop - i * sweepStep; }   // degrees left of ahead
+
+float pingFront() {
+  float d = readCm(TRIG_FRONT, ECHO_FRONT, SWEEP_TIMEOUT_US);
+  if (d < 0) { delay(20); d = readCm(TRIG_FRONT, ECHO_FRONT, SWEEP_TIMEOUT_US); }   // one retry, a lost echo is common
+  return d;
+}
+
+// Servo sweeps centerLeft +- half in steps of step, readings go to sweepD. Direction alternates each sweep.
+void doSweep(float centerLeft, float half, float step) {
+  sweepN = constrain((int)(2.0 * half / step + 0.5) + 1, 1, MAX_PTS);
+  sweepTop = centerLeft + half;
+  sweepStep = step;
+  bool fwd = sweepFwd;
+  sweepFwd = !sweepFwd;
+  for (int k = 0; k < sweepN; k++) {
+    int i = fwd ? k : sweepN - 1 - k;
+    servoDeg = constrain(SERVO_AHEAD_DEG - sweepAngle(i), 0.0f, 180.0f);
+    holdServo(k == 0 ? SERVO_FIRST_MS : SERVO_STEP_MS);
+    sweepD[i] = pingFront();
+    if (maskOn && ENTRY_MASK_CM > 0 && sweepD[i] >= 0 && sweepD[i] < ENTRY_MASK_CM) {
+      float b = objHeading + sweepAngle(i) - 180.0;            // bearing from the entry heading, 0 = straight behind
+      while (b > 180) b -= 360;
+      while (b < -180) b += 360;
+      if (fabs(b) <= ENTRY_MASK_DEG) sweepD[i] = -1;
+    }
+  }
+  servoDeg = SERVO_AHEAD_DEG;
+}
+
+// Group the last sweep into objects and pick one.
+//   expectD < 0 : the widest object, width OBJ_MIN_WIDTH_CM..OBJ_MAX_WIDTH_CM, with a flat front (OBJ_SPREAD_CM).
+//   expectD >= 0: (re-aim) the widest object about expectD away, any width.
+// Width = 2 * distance * tan(half the angular span). The span is the angle between the first and last
+// reading, plus one step (readings only land on the grid), minus the beam width (the beam sees an
+// object before and after it is straight ahead).
+Found findObject(float expectD) {
+  Found best = {false, 0, 0, 0};
+  int i = 0;
+  while (i < sweepN) {
+    if (!(sweepD[i] >= OBJ_MIN_CM && sweepD[i] <= OBJ_MAX_CM)) { i++; continue; }
+    int first = i, last = i, cnt = 1;
+    float sum = sweepD[i], lo = sweepD[i], hi = sweepD[i];
+    int j = i + 1;
+    while (j < sweepN) {
+      bool ok = sweepD[j] >= OBJ_MIN_CM && sweepD[j] <= OBJ_MAX_CM && fabs(sweepD[j] - sweepD[last]) <= CLUSTER_GAP_CM;
+      if (ok) { last = j; sum += sweepD[j]; cnt++; lo = min(lo, sweepD[j]); hi = max(hi, sweepD[j]); j++; continue; }
+      // one lost reading inside an object does not split it
+      bool next = (j + 1 < sweepN) && sweepD[j + 1] >= OBJ_MIN_CM && sweepD[j + 1] <= OBJ_MAX_CM
+                  && fabs(sweepD[j + 1] - sweepD[last]) <= CLUSTER_GAP_CM;
+      if (!(next && sweepD[j] < 0)) break;   // only a lost echo (-1) is bridged, a far or near reading ends the object
+      j++;
+    }
+    float d = sum / cnt;
+    float span = (last - first) * sweepStep + sweepStep - CONE_DEG;
+    float width = (span > 0) ? 2.0 * d * tan(span * 0.5 * 0.0174533) : 0.0;
+    Serial.print(F(" [obj ")); Serial.print((int)(0.5 * (sweepAngle(first) + sweepAngle(last)))); Serial.print('@'); Serial.print((int)d);
+    Serial.print(F(" w")); Serial.print((int)width); Serial.print(F(" n")); Serial.print(cnt); Serial.print(F(" s")); Serial.print((int)(hi - lo)); Serial.print(']');
+    bool take;
+    if (expectD < 0) take = (width >= OBJ_MIN_WIDTH_CM && width <= OBJ_MAX_WIDTH_CM && hi - lo <= OBJ_SPREAD_CM);
+    else             take = (cnt >= 2 && fabs(d - expectD) <= REAIM_TOL_CM);
+    if (take && (!best.ok || width > best.width)) {
+      best.ok = true; best.width = width; best.dist = d;
+      best.leftDeg = 0.5 * (sweepAngle(first) + sweepAngle(last));
+    }
+    i = last + 1;
+  }
+  return best;
+}
+
+void printSweep(const Found& f) {
+  Serial.print(F("SWEEP "));
+  for (int i = 0; i < sweepN; i++) {
+    Serial.print((int)sweepAngle(i)); Serial.print(':'); Serial.print((int)sweepD[i]); Serial.print(' ');
+  }
+  if (f.ok) { Serial.print(F("-> left ")); Serial.print(f.leftDeg); Serial.print(F(" dist ")); Serial.print(f.dist);
+              Serial.print(F(" width ")); Serial.println(f.width); }
+  else Serial.println(F("-> nothing"));
+}
+
+// ---------- Object mode ----------
+// Forget everything about the tournament. Used by setup() and by the simulation between runs.
+void objectReset() {
+  phase = START_IN_OBJECT ? PH_OBJECT : SKIP_LINE_SECTION ? PH_WALL : PH_LINE;
+  wallTicks = 0; tapeAge = 1e9;
+  objState = START_IN_OBJECT ? OB_SWEEP : OB_ENTER; objNext = OB_SWEEP;
+  maskOn = false; objHeading = surveyStartHeading = 0; objStallUs = 0;
+  objProgress = objTurnDone = objTurnTarget = 0;
+  objDist = -1; objSinceAim = objTotal = 0; objLastF = -1; objPrint = 0;
+  surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false;
+  turnSign = 0; turnEndTicks = 0;
+  servoDeg = SERVO_AHEAD_DEG; servoUs = 0; sweepFwd = true; sweepN = 0;
+}
+
+void enterObjectMode() {
+  phase = PH_OBJECT;
+  lineMode = false;
+  objState = OB_ENTER;
+  objProgress = 0;
+  turnSign = 0;
+  maskOn = true; objHeading = surveyStartHeading = 0; objStallUs = 0;
+  servoDeg = SERVO_AHEAD_DEG;
+}
+
+// Start object mode right here, any heading, no corridor behind (the "any heading" demo and the simulation).
+void objectStartDirect() {
+  phase = PH_OBJECT; lineMode = false; objState = OB_SWEEP; turnSign = 0; maskOn = false;
+  objHeading = surveyStartHeading = 0; surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false;
+}
+
+bool objectDone() { return phase == PH_OBJECT && objState == OB_DONE; }
+
+void beginTurn(float deg, ObjState next) {
+  Serial.print(F("TURN ")); Serial.println(deg);
+  objNext = next;
+  objTurnTarget = deg;
+  objTurnDone = 0;
+  prevTL = ticksOf(true); prevTR = ticksOf(false);   // coasting during the sweep is not part of the turn
+  turnSign = 0;
+  objState = (fabs(deg) < TURN_SKIP_DEG) ? next : OB_TURN;
+  if (objState == OB_CHARGE) { objProgress = 0; objLastF = -1; }
+}
+
+void objectStep(float dt, float dL, float dR) {
+  const float DEG_PER_TICK = 90.0 / TICKS_PER_90;   // both wheels counted: spin in place
+  float travel = 0.5 * (dL + dR);
+  float tl = 0, tr = 0;
+
+  switch (objState) {
+    case OB_ENTER:
+      objProgress += travel;
+      tl = tr = CHARGE_TPS * 0.8;
+      if (objProgress >= ENTER_TICKS) { objState = OB_SWEEP; tl = tr = 0; }
+      break;
+
+    case OB_SWEEP: {
+      // Survey: sweep, spin SPIN_DEG, sweep, ... Objects are ranked across ALL sweeps, so a decoy that
+      // happens to be in front is not mistaken for the biggest one.
+      drive(0, 0, dt);
+      holdServo(STOP_SETTLE_MS);
+      if (turnSign != 0) {                                      // heading = what we spun + what the car coasted after
+        surveyYaw += turnSign * (objTurnDone + (long)(ticksOf(true) + ticksOf(false) - turnEndTicks) * DEG_PER_TICK);
+        turnSign = 0;
+      }
+      if (surveyIdx == 0) surveyStartHeading = objHeading;
+      objHeading = surveyStartHeading + surveyYaw;
+      doSweep(0, SERVO_RANGE_DEG, SWEEP_STEP_DEG);
+      Found f = findObject(-1);
+      printSweep(f);
+      if (f.ok && (!surveyBest.ok || f.width > surveyBest.width)) {
+        surveyBest = f;
+        surveyBest.leftDeg = f.leftDeg + surveyYaw;           // bearing from the survey start heading
+      }
+      if (++surveyIdx < SURVEY_SWEEPS) {
+        beginTurn(SPIN_DEG, OB_SWEEP);
+      } else if (surveyBest.ok) {
+        float delta = surveyBest.leftDeg - surveyYaw;           // turn from where we face now (shortest way)
+        Serial.print(F("SURVEY best bearing ")); Serial.print(surveyBest.leftDeg); Serial.print(F(" facing ")); Serial.println(surveyYaw);
+        while (delta > 180) delta -= 360;
+        while (delta < -180) delta += 360;
+        objDist = surveyBest.dist; objSinceAim = 0; objTotal = 0;
+        objHeading = surveyStartHeading + surveyBest.leftDeg;   // facing the target after the turn
+        surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false;
+        beginTurn(delta, OB_CHARGE);
+      } else {
+        surveyIdx = 0; surveyYaw = 0;                          // nothing anywhere: survey again
+        beginTurn(SPIN_DEG, OB_SWEEP);
+      }
+      return;
+    }
+
+    case OB_TURN: {
+      objTurnDone += (dL + dR) * DEG_PER_TICK;
+      if (objTurnDone >= fabs(objTurnTarget) - TURN_COAST_DEG) {
+        drive(0, 0, dt);
+        turnEndTicks = ticksOf(true) + ticksOf(false);
+        turnSign = objTurnTarget > 0 ? 1 : -1;
+        objState = objNext;
+        if (objState == OB_CHARGE) { objProgress = 0; objLastF = -1; }
+        return;
+      }
+      float s = constrain(fabs(objTurnTarget) - objTurnDone, OBJ_TURN_MIN_TPS, OBJ_TURN_TPS);   // slow down for the last 35 deg
+      if (objTurnTarget > 0) { tl = -s; tr = s; }   // left
+      else                   { tl = s;  tr = -s; }  // right
+      break;
+    }
+
+    case OB_CHARGE: {
+      // HOOK for "stay inside the arena": check readIR() here and stop or turn when tape is under a sensor.
+      objSinceAim += travel; objTotal += travel;
+      float f = readCm(TRIG_FRONT, ECHO_FRONT, FRONT_TIMEOUT_US);
+      bool contact = (f >= 0 && f <= CONTACT_CM) || (f < 0 && objLastF >= 0 && objLastF <= BLIND_CM);
+      objLastF = f;
+      if (contact) { objState = OB_PUSH; objProgress = 0; }
+      else if (objSinceAim >= REAIM_TICKS && (f < 0 || f > REAIM_MIN_CM)) {
+        objDist = (f >= 0) ? f : max(objDist - objSinceAim, 5.0f);
+        objState = OB_REAIM;
+        drive(0, 0, dt);
+        return;
+      }
+      else if (objDist >= 0 && objTotal > objDist + CHARGE_EXTRA_TICKS) { objState = OB_SWEEP; surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false; drive(0, 0, dt); return; }
+      if (objState == OB_CHARGE || objState == OB_PUSH) { tl = tr = CHARGE_TPS; }
+      break;
+    }
+
+    case OB_REAIM: {
+      drive(0, 0, dt);
+      holdServo(STOP_SETTLE_MS);
+      doSweep(0, REAIM_HALF_DEG, SWEEP_STEP_DEG);
+      Found f = findObject(objDist);
+      printSweep(f);
+      objSinceAim = 0;
+      if (f.ok) {
+        float corr = fabs(f.leftDeg) >= REAIM_DEADBAND_DEG ? f.leftDeg : 0.0f;
+        objDist = f.dist; objHeading += corr; objStallUs = 0;
+        beginTurn(corr, OB_CHARGE);
+      }
+      else      { objState = OB_SWEEP; surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false; }
+      return;
+    }
+
+    case OB_PUSH:
+      objProgress += travel;
+      tl = tr = CHARGE_TPS;
+      if (objProgress >= PUSH_TICKS) { objState = OB_DONE; tl = tr = 0; }
+      break;
+
+    case OB_DONE:
+      break;
+  }
+
+  // Wheels commanded but not turning: pressed against the object (or a wall). That is as far as we go.
+  if ((objState == OB_CHARGE || objState == OB_PUSH) && measTps[0] < STALL_MEAS_TPS && measTps[1] < STALL_MEAS_TPS) {
+    objStallUs += (unsigned long)(dt * 1000000.0);
+    if (objStallUs >= OBJ_STALL_US) { objState = OB_DONE; tl = tr = 0; }
+  } else objStallUs = 0;
+
+  drive(tl, tr, dt);
+
+  if (++objPrint >= 10) {
+    objPrint = 0;
+    Serial.print(F("OBJ state:")); Serial.print((int)objState);
+    Serial.print(F(" F:")); Serial.print(objLastF);
+    Serial.print(F(" dist:")); Serial.print(objDist);
+    Serial.print(F(" tL:")); Serial.print(tl);
+    Serial.print(F(" tR:")); Serial.println(tr);
+  }
+}
+
 void setup() {
   pinMode(L_IN1, OUTPUT); pinMode(L_IN2, OUTPUT); pinMode(ENA, OUTPUT);
   pinMode(R_IN1, OUTPUT); pinMode(R_IN2, OUTPUT); pinMode(ENB, OUTPUT);
@@ -380,6 +750,8 @@ void setup() {
   pinMode(IR_L_PIN, INPUT);
   pinMode(IR_M_PIN, INPUT);
   pinMode(IR_R_PIN, INPUT);
+  pinMode(SERVO_PIN, OUTPUT);
+  digitalWrite(SERVO_PIN, LOW);
   prevPinC = PINC;
   PCICR  |= _BV(PCIE1);
   PCMSK1 |= _BV(ENC_L_BIT) | _BV(ENC_R_BIT) | IR_MASK;
@@ -387,13 +759,15 @@ void setup() {
   Serial.begin(115200);
   setMotor(L_IN1, L_IN2, ENA, 0);
   setMotor(R_IN1, R_IN2, ENB, 0);
-  delay(1000);                 // time to put the car down
+  holdServo(1000);             // time to put the car down. The servo centres meanwhile.
   loopUs = micros();
 }
 
 void loop() {
   // Line mode has no ultrasonic delays, so pace it to keep the wheel PI sane.
   if (lineMode) { while (micros() - loopUs < LINE_PERIOD_US) {} }
+  if (phase == PH_OBJECT) { while (micros() - loopUs < OBJ_PERIOD_US) {} }
+  if (phase == PH_OBJECT || SERVO_HOLD_ALWAYS) servoKeepAlive();   // object mode drives the servo. Before that it sits ahead.
 
   // ---------- Time step ----------
   unsigned long nowUs = micros();
@@ -407,14 +781,28 @@ void loop() {
   prevTL = tL; prevTR = tR;
   const float DEG_PER_TICK = 90.0 / TICKS_PER_90;   // pivot on one wheel: outer wheel ticks per degree
 
-  // ---------- Line check: tape and no wall on the left -> line mode ----------
-  // Wall wins when both are present, so the two modes don't flip back and forth.
+  // ---------- Phase check ----------
+  // PH_LINE: tape and no wall on the left -> line mode. Wall wins when both are present, so the two modes
+  //          don't flip back and forth.
+  // PH_WALL: tape (seen now or just before) and no wall on the left -> the arena entrance. Object mode for good.
   uint8_t ir = readIR();
-  if (!lineMode) {
-    bool noWall = (missCount >= LOST_LOOPS);
-    enterCount = (ir && noWall) ? enterCount + 1 : 0;
-    if (enterCount >= LINE_ENTER_LOOPS) enterLineMode();
+  if (phase == PH_WALL) {
+    float travel = 0.5 * (dL + dR);
+    wallTicks += travel;
+    tapeAge = ir ? 0.0 : tapeAge + travel;
   }
+  if (!lineMode && phase != PH_OBJECT) {
+    bool noWall = (missCount >= LOST_LOOPS);
+    if (phase == PH_LINE) {
+      enterCount = (ir && noWall) ? enterCount + 1 : 0;
+      if (enterCount >= LINE_ENTER_LOOPS) enterLineMode();
+    } else {
+      bool tapeNear = wallTicks >= ARENA_ARM_TICKS && tapeAge <= TAPE_MEMORY_TICKS;
+      enterCount = (tapeNear && noWall) ? enterCount + 1 : 0;
+      if (enterCount >= LINE_ENTER_LOOPS) { enterObjectMode(); drive(0, 0, dt); }
+    }
+  }
+  if (phase == PH_OBJECT) { objectStep(dt, dL, dR); return; }
   if (lineMode) { lineStep(ir, dt); return; }
 
   // ===================== WALL MODE (unchanged) =====================

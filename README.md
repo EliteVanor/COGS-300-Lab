@@ -16,7 +16,7 @@ sim/run_tests.sh --seeds 200 --dropout 0.10 --maxtps 60
 ```
 
 It needs only `g++`. Scenarios: straight corridor, notch in the left wall, 120 degree right turn, left
-wall missing for 40 and 100 cm, 90 degree corners, 30 degree bends. A run fails if the robot is stuck
+wall missing for 40 cm (a pocket) and 100 cm (a room), 90 degree corners, 30 degree bends, the left wall ending with an open room (the robot must turn at once). A run fails if the robot is stuck
 against a wall for more than 2 s, or (for goal scenarios) does not reach the goal in time.
 The turn-in scenarios depend on the real wheel speed: measure `MAX_TPS` before trusting them. Every bug fixed in the sketch has a scenario that failed before the fix.
 
@@ -25,7 +25,7 @@ Measure your robot and edit the constants at the top of that file.
 
 ## Wall mode behaviour (V_1)
 
-- Left wall lost: drive straight `SEARCH_STRAIGHT_TICKS` (10), then arc left `SEARCH_ARC_MAX_DEG` (30), repeat. It turns into side openings and never circles forever. Set `SEARCH_STRAIGHT_TICKS` to about 50 to cross gaps instead.
+- Left wall lost (V_3): arc left at once (`SEARCH_ARC_FIRST = true`), `SEARCH_ARC_MAX_DEG` (30) of arc, then `SEARCH_STRAIGHT_TICKS` (20) straight, repeat. The robot follows the wall round a corner right away and never circles forever. The price: it also turns into every gap or notch in the wall instead of crossing it. To cross gaps again, set `SEARCH_ARC_FIRST = false` (V_2 behaviour: straight first) and `SEARCH_STRAIGHT_TICKS` to about 50.
 - Front blocked: spin in place (not a pivot on one wheel). The turn ends after `TURN_MIN_DEG` and 2 clear front readings.
 - Wedged (wheels commanded, not turning for `STALL_US`): back up, spin, carry on.
 - A left reading beyond `WALL_MAX_CM` (24) is "no wall".
@@ -45,7 +45,18 @@ Object mode, in order:
 3. `OB_TURN`: spin in place (encoder ticks, the short way) to face the target. The spin slows down near the end, and the coast after it is measured and counted.
 4. `OB_CHARGE`: drive at the target. Every `REAIM_TICKS` stop, sweep +-25 degrees and correct the heading (`OB_REAIM`). Target lost: new survey.
 5. `OB_PUSH`: front reads 3 cm or less (or the echo vanishes inside the blind zone): push `PUSH_TICKS` more. Wheels stalled for 0.6 s counts as done too.
-6. `OB_DONE`: stop. A hook for "stay inside the white lines" is marked in `OB_CHARGE`.
+6. `OB_BORDER` (V_3): white tape under any IR sensor while charging or pushing means the border of the zone. The robot stops, reverses until the sensors are off the tape plus `BORDER_MARGIN_TICKS` (4), and finishes. It never drives out of the zone on purpose.
+7. `OB_DONE`: stop.
+
+### Zone filter (V_3)
+
+The sonar sees walls and objects beyond the tape. The robot dead-reckons its position from the encoders (frame: x along the corridor, y to the left, origin on the middle of the entrance tape). Any echo whose hit point is outside the taped polygon plus `ZONE_MARGIN_CM` (10) is ignored, so nothing outside the tape can become the target. Objects touching the tape count as inside.
+
+- The polygon is `ZONE_X` / `ZONE_Y`. **The numbers in the sketch are the simulation's guess (octagon 170 x 200 cm). Measure the real tape corners and replace them.** Set `ZONE_FILTER = false` to switch the filter off.
+- Start position: the entrance tape was crossed `tapeAge` ticks ago and the IR sensors are `IR_AHEAD_CM` ahead of the axle. The lateral start is assumed (`ENTRY_Y_CM`, 0 = middle of the mouth). Measure `TICK_CM`, `IR_AHEAD_CM` and `SENSOR_AHEAD_CM`.
+- Because the robot arcs left as soon as the wall ends, it may enter the arena turned. The sketch keeps the turning since the wall was lost (`lostYaw`), stops, and spins back to the corridor heading before it drives in, so the frame stays valid.
+- Not active in the "any heading" demo (`START_IN_OBJECT`): there is no corridor, so the start position is unknown. Only the tape hook protects that mode.
+- Dead reckoning drifts. Position error of a few cm and heading error of a few degrees are covered by the 10 cm margin. An object that sits on the tape inside the margin is the case the margin is for. No simulation scenario fails without the margin yet.
 
 Servo: signal on A5, 0 degrees = left, 90 = ahead, 180 = right. The sketch makes the pulse itself, so Timer1 and PWM on pins 9 and 10 (the motor enables) are not touched. Pulses go out only in object mode (`SERVO_HOLD_ALWAYS = false`), so line and wall timing is unchanged. Set it to true if the servo drifts in wall mode.
 
@@ -54,6 +65,10 @@ To demo "any heading": set `START_IN_OBJECT = true`, put the robot in the arena 
 ### Simulation of object mode
 
 `sim/run_tests.sh` also runs the arena scenarios: tape before, after and 30 cm past the end of the left wall, tape stripes in the corridor (must be ignored), and random start poses and headings inside the arena (with and without flat room walls). A run passes when the robot stops after touching the big box and never touched a decoy. The last two lines test only the sweep: how often the big box is found and how far off its angle is.
+
+V_3 scenarios: a wide box beyond the slanted tape edge (the filter must ignore it), and random start poses with a wide box outside the tape and no zone filter (only the border hook can keep the robot in). A run also fails if a front corner of the robot passes more than 3 cm beyond the tape centre line (the tape is 2.5 cm wide). Without the hook 21 of 100 runs fail that check, with it none. The robot can still overhang the tape by about 1 to 3 cm, mostly when it spins in place close to the border.
+
+V_3 numbers (100 seeds): the arena entry scenarios pass 96 to 99 percent, except "tape 30 cm past wall" at 68 percent (89 percent in V_2): the robot now arcs left while it crosses those 30 cm, so it reaches the tape off to the side and sees the big box at a bad angle. With `--dropout 0.10 --maxtps 60` the notch scenario passes 90 percent (V_2: 100, because V_2 crossed the notch) and `--strict` exits 1 there.
 
 Known limit: an ultrasonic sensor with a 15 to 25 degree beam can tell a 28 cm box from a 12 cm box only roughly. In the sim the robot picks the right box in about 80 to 85 percent of random poses, and about 95 percent when it comes in through the corridor. Those numbers come from a guessed beam model. Use `servo_sweep_test` on the real robot, then tune `CONE_DEG`, `OBJ_MIN_WIDTH_CM`, `OBJ_MAX_WIDTH_CM` and `SWEEP_STEP_DEG`. Objects closer than about 25 cm look narrower than they are.
 

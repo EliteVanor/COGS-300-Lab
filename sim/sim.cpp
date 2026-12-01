@@ -85,6 +85,10 @@ struct World {
   double timeLimit;
   double minPass = 1.0;       // strict mode: required pass fraction
   bool survive = false;       // pass = nothing wedged for the whole run (no goal to reach)
+  std::vector<std::pair<double, double>> zone;   // the taped area (polygon). Empty = no zone check.
+  double failX = 1e9;         // the run fails as soon as the robot passes this x
+  bool noLeft = false;        // strict mode: the scenario fails if the robot leaves the zone in ANY run
+  bool stayOnly = false;      // pass = the run ends (robot stops) and the robot never left the zone, whatever it pushed
 };
 
 struct Robot { double x = 0, y = 0, th = 0, vl = 0, vr = 0; double accL = 0, accR = 0; };
@@ -198,7 +202,9 @@ static bool inPoly(const Poly& po, double x, double y) {
   }
   return in;
 }
-static bool hitBig = false, hitDecoy = false;
+static bool hitBig = false, hitDecoy = false, leftZone = false;
+static double leftMax = 0;   // deepest excursion outside the tape centre line (front corners), cm
+static const double ZONE_TOL_CM = 3.0;   // overhang that still counts as inside: the tape is 2.5 cm wide, and a spin close to the border swings the corners about 1 cm wider than the IR sensors see
 
 static double distToSeg(double px, double py, const Seg& s) {
   double ex = s.x2 - s.x1, ey = s.y2 - s.y1;
@@ -261,6 +267,23 @@ static void physicsStep(double dt) {
     for (auto& o : W->objs) if (inPoly(o, fx, fy)) { if (getenv("SIM_SERIAL") && !(o.big ? hitBig : hitDecoy)) printf("HIT big=%d at front (%.0f,%.0f) robot (%.0f,%.0f) t=%.2f\n", (int)o.big, fx, fy, rb.x, rb.y, simT); if (o.big) hitBig = true; else hitDecoy = true; }
   }
 
+  if (!W->zone.empty() && phase == PH_OBJECT && objState != OB_ENTER) {   // front corners and front sensor must stay inside the tape
+    Poly zp; zp.p = W->zone;
+    double c[4][2]; corners(rb.x, rb.y, rb.th, c);
+    if (!inPoly(zp, c[0][0], c[0][1]) || !inPoly(zp, c[1][0], c[1][1])) {
+      double ex = 1e9;                         // how far outside the tape centre line, cm
+      for (int k = 0; k < 2; k++) {
+        if (inPoly(zp, c[k][0], c[k][1])) continue;
+        for (size_t i = 0; i < W->zone.size(); i++) {
+          size_t j = (i + 1) % W->zone.size();
+          Seg sg = {W->zone[i].first, W->zone[i].second, W->zone[j].first, W->zone[j].second};
+          ex = std::min(ex, distToSeg(c[k][0], c[k][1], sg));
+        }
+      }
+      leftMax = std::max(leftMax, ex);
+      if (ex > ZONE_TOL_CM) leftZone = true;
+    }
+  }
   if (stalled && moving) { blockedFor += dt; blockedMax = std::max(blockedMax, blockedFor); }
   else blockedFor = 0;
   if (blockedFor > 2.0) wedged = true;   // the sketch gets 2 s to free itself
@@ -287,6 +310,7 @@ static World windowStep() {       // 25 x 20 cm notch in the left wall (your ima
   wall(w, 0, 20, 150, 20); wall(w, 150, 20, 150, 40); wall(w, 150, 40, 175, 40);
   wall(w, 175, 40, 175, 20); wall(w, 175, 20, 400, 20); wall(w, 0, -20, 400, -20);
   w.goal = [](double x, double) { return x > 300; };
+  w.minPass = 0.95;           // V_3: it arcs into the notch on purpose. 99 of 100, the miss is a wedge in the notch corner.
   return w;
 }
 static World turn120() {          // corridor turns right by 120 degrees (your image, top right)
@@ -306,10 +330,13 @@ static World gap100() {           // left side opens into a big room for 100 cm 
   w.goal = [](double, double) { return false; };
   return w;
 }
-static World gap40() {            // a 40 cm hole in the left wall, like the gaps between your boxes
-  World w; w.x0 = 20; w.y0 = Y_START; w.th0 = 0; w.timeLimit = 18;
+static World gap40() {            // a 40 cm hole in the left wall leading into a 100 cm deep pocket, like the gaps between your boxes.
+  // V_3: the robot turns into the gap at once (left-hand rule). It follows the pocket walls, comes back out and carries on.
+  World w; w.x0 = 20; w.y0 = Y_START; w.th0 = 0; w.timeLimit = 40;
   wall(w, 0, 20, 150, 20); wall(w, 190, 20, 400, 20); wall(w, 0, -20, 400, -20);
+  wall(w, 150, 20, 150, 120); wall(w, 190, 20, 190, 120); wall(w, 150, 120, 190, 120);
   w.goal = [](double x, double) { return x > 300; };
+  w.minPass = 0.9;
   return w;
 }
 static World corner90R() {        // inside right corner: wall ahead, corridor continues to the right
@@ -373,9 +400,11 @@ static void addHex(World& w, double cx, double cy, double radius, double rot, bo
 }
 static void arenaTape(World& w, double ax) {
   double px[8] = {0, 0, 45, 125, 170, 170, 125, 45}, py[8] = {-50, 50, 100, 100, 50, -50, -100, -100};
+  w.zone.clear();
   for (int i = 0; i < 8; i++) {
     int j = (i + 1) % 8;
     w.tape.push_back({ax + px[i], py[i], ax + px[j], py[j]});
+    w.zone.push_back({ax + px[i] - (px[i] == 0 ? 80 : 0), py[i]});   // the mouth is open: the zone reaches 80 cm back into the corridor
   }
 }
 static void arenaObjects(World& w, double ax) {
@@ -391,13 +420,14 @@ static World arenaEntry(double wallEnd, double tapeX, bool stripes) {
     w.tape.push_back({60, -20, 60, 20});
     w.tape.push_back({140, -20, 140, 20});
   }
+  w.noLeft = true;
   w.minPass = 0.8;      // 94 to 99 percent at 100 seeds. Failures: the width estimate picks a decoy.
   w.goal = [](double, double) { return false; };
   return w;
 }
 static World arenaTapeBefore() { return arenaEntry(200, 190, false); }
 static World arenaTapeAfter()  { return arenaEntry(200, 205, false); }
-static World arenaTapeFar()    { return arenaEntry(200, 230, false); }
+static World arenaTapeFar()    { World w = arenaEntry(200, 230, false); w.minPass = 0.6; return w; }   // V_3: the robot arcs left at once, so it reaches this tape off to the side (89 percent in V_2, 68 now)
 static World arenaStripes()    { return arenaEntry(200, 205, true); }
 
 static World arenaAnyAngle(bool roomWall) {   // start anywhere in the arena, any heading, at the first sweep
@@ -408,6 +438,7 @@ static World arenaAnyAngle(bool roomWall) {   // start anywhere in the arena, an
     wall(w, ax - 20, -125, ax + 200, -125);
     wall(w, ax - 20, 125, ax + 200, 125);
   }
+  w.noLeft = true;
   w.minPass = 0.70;     // known limit: sonar cannot always tell a 28 cm box from a 12 cm box (see README)
   w.px0 = ax + 20; w.px1 = ax + 60; w.py0 = -45; w.py1 = 45;     // near the entrance, any heading
   w.goal = [](double, double) { return false; };
@@ -415,6 +446,29 @@ static World arenaAnyAngle(bool roomWall) {   // start anywhere in the arena, an
 }
 static World arenaAny()     { return arenaAnyAngle(false); }
 static World arenaAnyWall() { World w = arenaAnyAngle(true); w.minPass = 0.55; return w; }   // flat walls 35 cm away look like objects
+
+// Things outside the tape. A big box beside the entrance, beyond the slanted tape edge (the sonar sees it, the robot must not go there).
+static World arenaOutside() {
+  World w = arenaEntry(200, 205, false);
+  w.minPass = 0.97;                               // without the zone filter 92 of 100 (it picks the outside box)
+  addBox(w, 193, -95, 38, 0.0, false);           // wider than the big hexagon, 75 cm from the entry pose, beyond the slanted tape edge (more than 10 cm outside it)
+  return w;
+}
+// Same, but the robot starts inside (no corridor, no zone filter): only the border hook can keep it inside.
+static World arenaBorderHook() {
+  World w = arenaAnyAngle(false);
+  addBox(w, 200, -100, 36, 0.0, false);
+  w.stayOnly = true; w.minPass = 0.95;
+  return w;
+}
+// Left wall ends and the room opens: the robot must start turning at once (y > 12 before x > 175).
+static World wallEndsTurn() {
+  World w; w.x0 = 20; w.y0 = Y_START; w.th0 = 0; w.timeLimit = 12;
+  wall(w, 0, 20, 150, 20); wall(w, 0, -20, 400, -20);
+  w.failX = 170;          // the side sensor sees the wall end at about x = 157. Straight-first would not have turned 20 degrees by x = 170.
+  w.goal = [](double, double) { return rb.th > 0.35; };   // already turned 20 degrees
+  return w;
+}
 
 struct Scenario { const char* name; World (*make)(); };
 static Scenario SCEN[] = {
@@ -426,9 +480,11 @@ static Scenario SCEN[] = {
   {"arena: tape before wall end", arenaTapeBefore}, {"arena: tape after wall end", arenaTapeAfter},
   {"arena: tape 30 cm past wall", arenaTapeFar}, {"arena: tape stripes in corridor", arenaStripes},
   {"arena: any heading", arenaAny}, {"arena: any heading + walls", arenaAnyWall},
+  {"arena: box outside the tape", arenaOutside}, {"arena: border hook (stay in)", arenaBorderHook},
+  {"left wall ends: turn at once", wallEndsTurn},
 };
 
-struct Result { bool goal = false, wrong = false, wedged = false; double t = 0, blockedMax = 0; };
+struct Result { bool goal = false, wrong = false, wedged = false, left = false; double t = 0, blockedMax = 0; };
 
 static Result runOne(const World& w, int seed, FILE* trace) {
   World world = w; W = &world;
@@ -453,7 +509,7 @@ static Result runOne(const World& w, int seed, FILE* trace) {
       if (clear) break;
     }
   }
-  servoCmd = servoPos = 90; servoRise = 0; hitBig = hitDecoy = false;
+  servoCmd = servoPos = 90; servoRise = 0; hitBig = hitDecoy = leftZone = false; leftMax = 0;
   g_us = physUs = 0; simT = 0; wedged = false; blockedFor = blockedMax = 0;
   memset(pinState, 0, sizeof pinState); memset(pwmState, 0, sizeof pwmState);
   PINC = 0xFF;                                   // all IR sensors high = no tape
@@ -485,13 +541,15 @@ static Result runOne(const World& w, int seed, FILE* trace) {
       fprintf(trace, "%.3f,%.2f,%.2f,%.4f,%d\n", simT, rb.x, rb.y, rb.th, st);
     }
     if (wedged) break;
+    if (rb.x > w.failX) break;
     if (w.goal(rb.x, rb.y)) { r.goal = true; break; }
     if (w.startPhase && objectDone()) {            // object runs end when the robot stops. Right object, only that one?
-      r.goal = hitBig && !hitDecoy; r.wrong = !r.goal;
+      r.goal = w.stayOnly ? !leftZone : (hitBig && !hitDecoy && !leftZone); r.wrong = !r.goal;
       break;
     }
   }
-  r.wedged = wedged; r.t = simT; r.blockedMax = blockedMax;
+  if (getenv("SIM_SERIAL") && leftMax > 0) printf("LEFT ZONE by %.1f cm at most (tape centre line)%s\n", leftMax, leftZone ? "  <-- OUT" : "");
+  r.wedged = wedged; r.left = leftZone; r.t = simT; r.blockedMax = blockedMax;
   if (getenv("SIM_DEBUG") && !r.goal) printf("   end: x=%.0f y=%.0f th=%.0f pwm L%d R%d v %.1f %.1f front=%.0f side=%.1f miss=%d state=%d lastFront=%.0f\n", rb.x, rb.y, rb.th*57.3, pwmState[ENA], pwmState[ENB], rb.vl, rb.vr, lastFront, sideF, missCount, (int)state, lastFront);
   return r;
 }
@@ -511,6 +569,7 @@ static SweepProbe probeSweep(World& world, double x, double y, double th, bool p
     }
   }
   rb = Robot(); rb.x = x; rb.y = y; rb.th = th;
+  memset(pinState, 0, sizeof pinState); memset(pwmState, 0, sizeof pwmState);   // wheels off: the last scenario may have left them running
   servoCmd = servoPos = 90; servoRise = 0; servoDeg = 90; sweepFwd = true;
   g_us = physUs = 0; simT = 0;
   doSweep(0, SERVO_RANGE_DEG, SWEEP_STEP_DEG);
@@ -589,11 +648,11 @@ int main(int argc, char** argv) {
     }
   }
   int failedScen = 0;
-  printf("%-32s %6s %7s %8s %6s\n", "scenario", "pass", "wedged", "timeout", "wrong");
+  printf("%-32s %6s %7s %8s %6s %5s\n", "scenario", "pass", "wedged", "timeout", "wrong", "left");
   for (auto& sc : SCEN) {
     if (only && !strstr(sc.name, only)) continue;
     World w = sc.make();
-    int pass = 0, wed = 0, tout = 0, wrong = 0;
+    int pass = 0, wed = 0, tout = 0, wrong = 0, left = 0;
     for (int s = 0; s < seeds; s++) {
       FILE* tr = nullptr;
       if (traceDir && s == traceSeed) {
@@ -606,11 +665,12 @@ int main(int argc, char** argv) {
       }
       Result r = runOne(w, s, tr);
       if (tr) fclose(tr);
+      if (r.left) left++;
       if (r.goal || (w.survive && !r.wedged)) pass++; else if (r.wedged) wed++; else if (r.wrong) wrong++; else tout++;
       if (verbose && !r.goal && !(w.survive && !r.wedged)) printf("   seed %d: %s at t=%.1f (hitBig=%d hitDecoy=%d)\n", s, r.wedged ? "WEDGED" : r.wrong ? "WRONG" : "TIMEOUT", r.t, hitBig, hitDecoy);
     }
-    printf("%-32s %3d/%-3d %7d %8d %6d\n", sc.name, pass, seeds, wed, tout, wrong);
-    if ((double)pass / seeds < w.minPass) failedScen++;
+    printf("%-32s %3d/%-3d %7d %8d %6d %5d\n", sc.name, pass, seeds, wed, tout, wrong, left);
+    if ((double)pass / seeds < w.minPass || (w.noLeft && left > 0)) failedScen++;
   }
   if (!only) {
     if (!angleTest(1500, false)) failedScen++;

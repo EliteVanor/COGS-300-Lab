@@ -3,10 +3,10 @@
 // WALL MODE (unchanged from the working version)
 //   Holds TARGET_CM from the left wall, wheel speed set by encoders.
 //   FOLLOW : PD on side distance. Too far from wall -> right wheel faster (steer left).
-//   SEARCH : left wall gone -> drive straight SEARCH_STRAIGHT_TICKS, then arc left, so the robot turns
-//            into side openings almost at once. It turns in steps: SEARCH_ARC_MAX_DEG of arc, then
-//            SEARCH_STRAIGHT_TICKS straight, repeat. So it can never circle forever. Raise
-//            SEARCH_STRAIGHT_TICKS (about 50) to cross gaps instead of turning into them.
+//   SEARCH : left wall gone -> arc left AT ONCE (SEARCH_ARC_FIRST), so the robot follows the wall round the
+//            corner right away. It turns in steps: SEARCH_ARC_MAX_DEG of arc, SEARCH_STRAIGHT_TICKS straight,
+//            repeat, so it can never circle forever. It turns into every gap in the wall. To cross gaps
+//            instead, set SEARCH_ARC_FIRST = false (straight first) and raise SEARCH_STRAIGHT_TICKS (about 50).
 //   TURN_L : front blocked and no wall on the left -> spin in place to the left.
 //   TURN_R : front blocked and wall on the left    -> spin in place to the right.
 //            The direction is decided once, when the turn starts. "No wall" means the left
@@ -42,7 +42,11 @@
 //   OB_TURN  : spin in place (encoder ticks), the short way, to face the target (or SPIN_DEG between sweeps).
 //   OB_CHARGE: drive at the object. Every REAIM_TICKS stop, sweep a narrow window and correct the heading (OB_REAIM).
 //   OB_PUSH  : front reads CONTACT_CM or less (or the echo vanishes inside the blind zone): push PUSH_TICKS more.
+//   OB_BORDER: white tape (the border of the zone) under an IR sensor while charging or pushing: stop, back off the
+//              tape, done. The robot never drives out of the zone.
 //   OB_DONE  : stop.
+//   Zone filter: the robot dead-reckons its position from the encoders. Echoes whose hit point is outside the taped
+//   polygon (ZONE_X/ZONE_Y) plus ZONE_MARGIN_CM are ignored, so walls and objects beyond the tape are never targets.
 //
 // Wall and line mode can reverse only in wall BACKUP. Line mode never reverses.
 // Speeds are in encoder ticks per second. Each wheel is feedforward + PI.
@@ -115,7 +119,8 @@ const float FRONT_CLEAR_CM = 25.0;       // must read above this to leave the tu
 const float SLOW_START_CM  = 80.0;       // start slowing here
 
 // ---------- Search, turn and recovery ----------
-const float SEARCH_STRAIGHT_TICKS = 10.0;  // straight run after the wall is lost, in encoder ticks (about cm). Short = turn into openings. About 50 = cross gaps.
+const float SEARCH_STRAIGHT_TICKS = 20.0;  // straight run between the search arcs, in encoder ticks (about cm). 0 = one continuous arc.
+const bool  SEARCH_ARC_FIRST      = true;  // true: the first arc starts at once (follow the wall round the corner). false: straight SEARCH_STRAIGHT_TICKS first, as in V_2.
 const float SEARCH_ARC_MAX_DEG    = 30.0;  // arc left this far, then straight SEARCH_STRAIGHT_TICKS, repeat (stair-step arc)
 const float TURN_MIN_DEG          = 25.0;  // a turn must rotate at least this much before it can end
 const int   TURN_CLEAR_LOOPS      = 2;     // front must read clear this many loops in a row to end a turn
@@ -193,6 +198,21 @@ const float PUSH_TICKS      = 20.0;      // push this far after contact
 const float CHARGE_EXTRA_TICKS = 40.0;   // charged this much further than the object distance: give up, sweep again
 const float ENTRY_MASK_DEG  = 70.0;      // behind the robot's entry heading (+-this), the corridor walls are ignored ...
 const float ENTRY_MASK_CM   = 60.0;      // ... when they are closer than this. Set ENTRY_MASK_CM to 0 to switch it off.
+const float BORDER_BACK_TPS  = 30.0;     // reverse speed after the tape was seen
+const float BORDER_MARGIN_TICKS = 4.0;   // keep reversing this far after the sensors left the tape
+const float BORDER_BACK_MAX_TICKS = 25.0; // never reverse further than this
+// Zone = the area inside the white tape, as a polygon in cm. Frame: x along the entry heading, y to the left,
+// origin on the middle of the entrance tape. THESE NUMBERS ARE THE SIMULATION'S GUESS (octagon 170 x 200 cm):
+// measure the real tape corners and replace them. Set ZONE_FILTER to false to switch the filter off.
+const bool  ZONE_FILTER     = true;
+const int   ZONE_N          = 8;
+const float ZONE_X[ZONE_N]  = {0, 0, 45, 125, 170, 170, 125, 45};
+const float ZONE_Y[ZONE_N]  = {-50, 50, 100, 100, 50, -50, -100, -100};
+const float ZONE_MARGIN_CM  = 10.0;      // echoes up to this far outside the tape still count (objects touching the tape)
+const float ENTRY_Y_CM      = 0.0;       // lateral position of the robot on the entrance line (0 = middle of the mouth)
+const float TICK_CM     = 1.0;       // distance per encoder tick. Measure it.
+const float IR_AHEAD_CM     = 12.0;      // IR sensors, ahead of the wheel axle. Measure it.
+const float SENSOR_AHEAD_CM = 13.0;      // front ultrasonic, ahead of the wheel axle. Measure it.
 const unsigned long OBJ_STALL_US = 600000;   // charging or pushing with wheels commanded but not turning this long = done
 const unsigned long OBJ_PERIOD_US = 20000;   // control period in object mode (also the servo refresh)
 
@@ -218,6 +238,7 @@ unsigned long prevTL = 0, prevTR = 0;
 float turnYaw = 0, turnMinDeg = TURN_MIN_DEG;   // degrees spun in the current turn
 int   clearCount = 0;
 float searchTicks = 0, searchYaw = 0;           // travel and left-arc since the wall was lost
+float lostYaw = 0;                              // all the turning since the wall was lost, degrees left (the heading at the arena entrance, relative to the corridor)
 unsigned long stallUs = 0, backupEndUs = 0, lastRecoverUs = 0;
 bool recoverRight = true;                       // direction of the spin after backing out
 
@@ -239,10 +260,13 @@ enum Phase { PH_LINE, PH_WALL, PH_OBJECT };
 Phase phase = START_IN_OBJECT ? PH_OBJECT : SKIP_LINE_SECTION ? PH_WALL : PH_LINE;
 float wallTicks = 0, tapeAge = 1e9;       // wall phase: travel so far, travel since tape was last seen
 
-enum ObjState { OB_ENTER, OB_SWEEP, OB_TURN, OB_CHARGE, OB_REAIM, OB_PUSH, OB_DONE };
+enum ObjState { OB_ENTER, OB_SWEEP, OB_TURN, OB_CHARGE, OB_REAIM, OB_PUSH, OB_BORDER, OB_DONE };
 ObjState objState = START_IN_OBJECT ? OB_SWEEP : OB_ENTER, objNext = OB_SWEEP;
 bool  maskOn = false;                     // ignore close echoes behind the entry heading (corridor walls)
 float objHeading = 0;                     // heading relative to the entry heading, degrees left (dead reckoning)
+bool  zoneOn = false;                     // zone filter active (needs the corridor entry for a known start position)
+float objX = 0, objY = 0;                 // wheel axle position in the zone frame, cm (dead reckoning)
+float borderBack = 0;                     // OB_BORDER: reverse distance so far, ticks
 float surveyStartHeading = 0;
 unsigned long objStallUs = 0;
 float objProgress = 0;                    // travel in the current move (ticks)
@@ -498,6 +522,28 @@ float pingFront() {
   return d;
 }
 
+// Inside the taped polygon, or within ZONE_MARGIN_CM of its edge.
+bool inZone(float x, float y) {
+  bool in = false;
+  float dmin = 1e9;
+  for (int i = 0, j = ZONE_N - 1; i < ZONE_N; j = i++) {
+    float xi = ZONE_X[i], yi = ZONE_Y[i], xj = ZONE_X[j], yj = ZONE_Y[j];
+    if (((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) in = !in;
+    float ex = xj - xi, ey = yj - yi;
+    float t = constrain(((x - xi) * ex + (y - yi) * ey) / (ex * ex + ey * ey), 0.0f, 1.0f);
+    float dx = x - (xi + t * ex), dy = y - (yi + t * ey);
+    dmin = min(dmin, sqrt(dx * dx + dy * dy));
+  }
+  return in || dmin <= ZONE_MARGIN_CM;
+}
+
+// Move the dead-reckoned position along the current heading. ticks < 0 = reversing.
+void movePose(float ticks) {
+  float a = objHeading * 0.0174533;
+  objX += ticks * TICK_CM * cos(a);
+  objY += ticks * TICK_CM * sin(a);
+}
+
 // Servo sweeps centerLeft +- half in steps of step, readings go to sweepD. Direction alternates each sweep.
 void doSweep(float centerLeft, float half, float step) {
   sweepN = constrain((int)(2.0 * half / step + 0.5) + 1, 1, MAX_PTS);
@@ -515,6 +561,11 @@ void doSweep(float centerLeft, float half, float step) {
       while (b > 180) b -= 360;
       while (b < -180) b += 360;
       if (fabs(b) <= ENTRY_MASK_DEG) sweepD[i] = -1;
+    }
+    if (zoneOn && sweepD[i] >= 0) {                              // hit point outside the tape: not ours
+      float a = (objHeading + sweepAngle(i)) * 0.0174533;
+      float r = SENSOR_AHEAD_CM + sweepD[i];
+      if (!inZone(objX + r * cos(a), objY + r * sin(a))) sweepD[i] = -1;
     }
   }
   servoDeg = SERVO_AHEAD_DEG;
@@ -576,7 +627,7 @@ void objectReset() {
   phase = START_IN_OBJECT ? PH_OBJECT : SKIP_LINE_SECTION ? PH_WALL : PH_LINE;
   wallTicks = 0; tapeAge = 1e9;
   objState = START_IN_OBJECT ? OB_SWEEP : OB_ENTER; objNext = OB_SWEEP;
-  maskOn = false; objHeading = surveyStartHeading = 0; objStallUs = 0;
+  maskOn = false; zoneOn = false; objX = objY = 0; borderBack = 0; lostYaw = 0; objHeading = surveyStartHeading = 0; objStallUs = 0;
   objProgress = objTurnDone = objTurnTarget = 0;
   objDist = -1; objSinceAim = objTotal = 0; objLastF = -1; objPrint = 0;
   surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false;
@@ -584,19 +635,35 @@ void objectReset() {
   servoDeg = SERVO_AHEAD_DEG; servoUs = 0; sweepFwd = true; sweepN = 0;
 }
 
+void beginTurn(float deg, ObjState next);
+
 void enterObjectMode() {
   phase = PH_OBJECT;
   lineMode = false;
   objState = OB_ENTER;
   objProgress = 0;
   turnSign = 0;
-  maskOn = true; objHeading = surveyStartHeading = 0; objStallUs = 0;
+  maskOn = true; objStallUs = 0;
+  // Frame: x along the corridor, the way the robot drove while it followed the left wall. The search arc after the
+  // wall ended may have turned the robot already, so it starts with that heading (lostYaw).
+  float entryYaw = constrain(lostYaw, -90.0f, 90.0f);
+  objHeading = surveyStartHeading = entryYaw;
+  // Where are we? The IR sensors crossed the entrance tape tapeAge ticks ago, so the axle is that far past it,
+  // minus the distance from the axle to the sensors. Lateral position is assumed (ENTRY_Y_CM).
+  zoneOn = ZONE_FILTER; borderBack = 0;
+  float ahead = tapeAge * TICK_CM - IR_AHEAD_CM;     // along the heading
+  objX = ahead * cos(objHeading * 0.0174533); objY = ENTRY_Y_CM + ahead * sin(objHeading * 0.0174533);
+  // Face along the corridor again before driving in: the zone frame and the entry run then match the arena.
+  objHeading = surveyStartHeading = 0;
+  setMotor(L_IN1, L_IN2, ENA, 0); setMotor(R_IN1, R_IN2, ENB, 0);
+  holdServo(STOP_SETTLE_MS);                          // stop first: the coast must not count as turning
+  beginTurn(-entryYaw, OB_ENTER);
   servoDeg = SERVO_AHEAD_DEG;
 }
 
 // Start object mode right here, any heading, no corridor behind (the "any heading" demo and the simulation).
 void objectStartDirect() {
-  phase = PH_OBJECT; lineMode = false; objState = OB_SWEEP; turnSign = 0; maskOn = false;
+  phase = PH_OBJECT; lineMode = false; objState = OB_SWEEP; turnSign = 0; maskOn = false; zoneOn = false;
   objHeading = surveyStartHeading = 0; surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false;
 }
 
@@ -610,19 +677,26 @@ void beginTurn(float deg, ObjState next) {
   prevTL = ticksOf(true); prevTR = ticksOf(false);   // coasting during the sweep is not part of the turn
   turnSign = 0;
   objState = (fabs(deg) < TURN_SKIP_DEG) ? next : OB_TURN;
-  if (objState == OB_CHARGE) { objProgress = 0; objLastF = -1; }
+  if (objState == OB_CHARGE) { objProgress = 0; objLastF = -1; readIR(); }
 }
 
-void objectStep(float dt, float dL, float dR) {
+void objectStep(float dt, float dL, float dR, uint8_t ir) {
   const float DEG_PER_TICK = 90.0 / TICKS_PER_90;   // both wheels counted: spin in place
   float travel = 0.5 * (dL + dR);
   float tl = 0, tr = 0;
 
+  // The tape is the border of the zone. Seen while driving forward at the object: stop and back off it.
+  if ((objState == OB_CHARGE || objState == OB_PUSH) && ir) {
+    Serial.println(F("BORDER tape under a sensor"));
+    objState = OB_BORDER; objProgress = 0; borderBack = 0;
+  }
+
   switch (objState) {
     case OB_ENTER:
       objProgress += travel;
+      movePose(travel);
       tl = tr = CHARGE_TPS * 0.8;
-      if (objProgress >= ENTER_TICKS) { objState = OB_SWEEP; tl = tr = 0; }
+      if (objProgress >= ENTER_TICKS) { objState = OB_SWEEP; tl = tr = 0; turnSign = 0; }   // the spin back to the corridor heading is not part of the survey
       break;
 
     case OB_SWEEP: {
@@ -636,6 +710,7 @@ void objectStep(float dt, float dL, float dR) {
       }
       if (surveyIdx == 0) surveyStartHeading = objHeading;
       objHeading = surveyStartHeading + surveyYaw;
+      Serial.print(F("POSE x ")); Serial.print(objX); Serial.print(F(" y ")); Serial.print(objY); Serial.print(F(" heading ")); Serial.println(objHeading);
       doSweep(0, SERVO_RANGE_DEG, SWEEP_STEP_DEG);
       Found f = findObject(-1);
       printSweep(f);
@@ -668,7 +743,7 @@ void objectStep(float dt, float dL, float dR) {
         turnEndTicks = ticksOf(true) + ticksOf(false);
         turnSign = objTurnTarget > 0 ? 1 : -1;
         objState = objNext;
-        if (objState == OB_CHARGE) { objProgress = 0; objLastF = -1; }
+        if (objState == OB_CHARGE) { objProgress = 0; objLastF = -1; readIR(); }   // tape crossed during the spin does not count
         return;
       }
       float s = constrain(fabs(objTurnTarget) - objTurnDone, OBJ_TURN_MIN_TPS, OBJ_TURN_TPS);   // slow down for the last 35 deg
@@ -678,8 +753,8 @@ void objectStep(float dt, float dL, float dR) {
     }
 
     case OB_CHARGE: {
-      // HOOK for "stay inside the arena": check readIR() here and stop or turn when tape is under a sensor.
       objSinceAim += travel; objTotal += travel;
+      movePose(travel);
       float f = readCm(TRIG_FRONT, ECHO_FRONT, FRONT_TIMEOUT_US);
       bool contact = (f >= 0 && f <= CONTACT_CM) || (f < 0 && objLastF >= 0 && objLastF <= BLIND_CM);
       objLastF = f;
@@ -713,8 +788,17 @@ void objectStep(float dt, float dL, float dR) {
 
     case OB_PUSH:
       objProgress += travel;
+      movePose(travel);
       tl = tr = CHARGE_TPS;
       if (objProgress >= PUSH_TICKS) { objState = OB_DONE; tl = tr = 0; }
+      break;
+
+    case OB_BORDER:                                  // reverse until the sensors are off the tape, plus a margin
+      borderBack += travel;
+      objProgress = ir ? 0.0f : objProgress + travel;
+      movePose(-travel);
+      tl = tr = -BORDER_BACK_TPS;
+      if (objProgress >= BORDER_MARGIN_TICKS || borderBack >= BORDER_BACK_MAX_TICKS) { objState = OB_DONE; tl = tr = 0; }
       break;
 
     case OB_DONE:
@@ -802,7 +886,7 @@ void loop() {
       if (enterCount >= LINE_ENTER_LOOPS) { enterObjectMode(); drive(0, 0, dt); }
     }
   }
-  if (phase == PH_OBJECT) { objectStep(dt, dL, dR); return; }
+  if (phase == PH_OBJECT) { objectStep(dt, dL, dR, ir); return; }
   if (lineMode) { lineStep(ir, dt); return; }
 
   // ===================== WALL MODE (unchanged) =====================
@@ -842,12 +926,15 @@ void loop() {
   if (wallLost) { haveSide = false; dFilt = 0; }
 
   // Search bookkeeping: run straight first, then arc. Cleared whenever the wall is back.
-  if (!wallLost || state != FOLLOW) { searchTicks = 0; searchYaw = 0; }
+  if (!wallLost || state != FOLLOW) { searchTicks = SEARCH_ARC_FIRST ? SEARCH_STRAIGHT_TICKS : 0.0f; searchYaw = 0; }   // armed: the first arc starts at once
   else {
     searchTicks += 0.5 * (dL + dR);
     searchYaw   += (dR - dL) * DEG_PER_TICK;
     if (searchYaw >= SEARCH_ARC_MAX_DEG) { searchTicks = 0; searchYaw = 0; }   // arc done, straight again
   }
+
+  if (!wallLost) lostYaw = 0;
+  else if (state == FOLLOW) lostYaw += (dR - dL) * DEG_PER_TICK;
 
   // ---------- State change ----------
   if (state == FOLLOW && front < FRONT_TURN_CM) {

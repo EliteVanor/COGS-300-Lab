@@ -3,10 +3,17 @@
 // WALL MODE (unchanged from the working version)
 //   Holds TARGET_CM from the left wall, wheel speed set by encoders.
 //   FOLLOW : PD on side distance. Too far from wall -> right wheel faster (steer left).
-//   SEARCH : left wall gone -> arc left until it is found again.
-//   TURN_L : front blocked and no wall on the left -> pivot left.
-//   TURN_R : front blocked and wall on the left    -> pivot right.
-//            The direction is decided once, when the turn starts.
+//   SEARCH : left wall gone -> drive straight SEARCH_STRAIGHT_TICKS, then arc left, so the robot turns
+//            into side openings almost at once. It turns in steps: SEARCH_ARC_MAX_DEG of arc, then
+//            SEARCH_STRAIGHT_TICKS straight, repeat. So it can never circle forever. Raise
+//            SEARCH_STRAIGHT_TICKS (about 50) to cross gaps instead of turning into them.
+//   TURN_L : front blocked and no wall on the left -> spin in place to the left.
+//   TURN_R : front blocked and wall on the left    -> spin in place to the right.
+//            The direction is decided once, when the turn starts. "No wall" means the left
+//            wall has been missing for TURN_LOST_LOOPS loops, so one lost echo cannot flip it.
+//            A turn ends only after TURN_MIN_DEG of rotation AND the front reads clear twice.
+//   BACKUP : wheels commanded but not turning for STALL_US (wedged on a wall) -> reverse
+//            BACKUP_US, then spin RECOVER_TURN_DEG (right first, the other way if it wedges again).
 //
 // LINE MODE (new)
 //   Entered as soon as any IR sensor sees tape. Line following has priority over the wall.
@@ -65,8 +72,8 @@ const int   PWM_MIN    = 70;             // PWM where a wheel just starts to tur
 // ---------- Speeds (ticks per second). Keep CRUISE_TPS well under MAX_TPS. ----------
 const float CRUISE_TPS = 50.0;           // front clear
 const float MIN_TPS    = 30.0;           // front close
-const float TURN_TPS   = 45.0;           // outer wheel while turning
-const float TURN_INNER_FRAC  = 0.0;      // inner wheel during turn, 0 = pivot
+const float TURN_TPS   = 35.0;           // outer wheel while turning
+const float TURN_INNER_FRAC  = -1.0;     // inner wheel during turn: 0 = pivot on a wheel, -1 = spin in place
 const float SEARCH_INNER_FRAC = 0.3;     // left wheel while searching, fraction of speed
 
 // ===================================================================================================
@@ -79,13 +86,29 @@ const float ERR_MAX_CM  = 12.0;           // cap on position error, stops steep 
 const float KP          = 4.0;           // tick/s of steering per cm of error
 const float KD          = 2.0;           // tick/s of steering per cm/s of drift
 const float STEER_MAX   = 40.0;          // tick/s
-const float WALL_MAX_CM = 50.0;          // side reading beyond this = no wall
-const int   LOST_LOOPS  = 2;             // bad side readings in a row before the wall is lost
+const float WALL_MAX_CM = 24.0;          // side reading beyond this = no wall (TARGET_CM + ERR_MAX_CM: past this the PD saturates anyway)
+const float LINE_WALL_CM = 50.0;         // line mode: side reading below this counts as the wall (unchanged from before)
+const int   LOST_LOOPS  = 2;             // bad side readings in a row before the wall is lost (starts SEARCH)
+const int   TURN_LOST_LOOPS = 5;         // bad readings in a row before a front stop counts as "no wall" (turn left)
+const int   NO_WALL     = 1000;          // missCount value meaning "no wall for a long time"
 
 // ---------- Front ----------
 const float FRONT_TURN_CM  = 15.0;       // closer than this -> turn
 const float FRONT_CLEAR_CM = 25.0;       // must read above this to leave the turn
 const float SLOW_START_CM  = 80.0;       // start slowing here
+
+// ---------- Search, turn and recovery ----------
+const float SEARCH_STRAIGHT_TICKS = 10.0;  // straight run after the wall is lost, in encoder ticks (about cm). Short = turn into openings. About 50 = cross gaps.
+const float SEARCH_ARC_MAX_DEG    = 30.0;  // arc left this far, then straight SEARCH_STRAIGHT_TICKS, repeat (stair-step arc)
+const float TURN_MIN_DEG          = 25.0;  // a turn must rotate at least this much before it can end
+const int   TURN_CLEAR_LOOPS      = 2;     // front must read clear this many loops in a row to end a turn
+const unsigned long STALL_US      = 500000;   // wheels commanded but not turning this long = wedged
+const float STALL_CMD_TPS         = 15.0;     // "commanded" means a wheel target above this
+const float STALL_MEAS_TPS        = 3.0;      // "not turning" means both wheels measure below this
+const float BACKUP_TPS            = 30.0;     // reverse speed while backing out
+const unsigned long BACKUP_US     = 500000;   // reverse time
+const float RECOVER_TURN_DEG      = 40.0;     // spin this much after backing out
+const unsigned long RECOVER_RETRY_US = 6000000; // wedged again within this time = switch spin direction
 
 // ---------- Sensor timeouts ----------
 const unsigned long SIDE_TIMEOUT_US  = 3500;   // about 60 cm
@@ -110,18 +133,26 @@ const int   LINE_TO_WALL_LOOPS = 2;      // side wall seen this many line loops 
 // ===================================================================================================
 
 // ---------- State ----------
-enum State { FOLLOW, TURN_L, TURN_R };
+enum State { FOLLOW, TURN_L, TURN_R, BACKUP };
 State state = FOLLOW;
 
 float sideF = 0, prevSide = 0, dFilt = 0;
 bool  haveSide = false;
-int   missCount = LOST_LOOPS;     // start as "no wall" until one is seen
+int   missCount = NO_WALL;        // start as "no wall" until one is seen
 
 float lastFront = 999;
 int   frontMisses = 0;
 
 unsigned long loopUs = 0;
 int printCount = 0;
+
+// Rotation and travel measured from the encoders (reset per manoeuvre).
+unsigned long prevTL = 0, prevTR = 0;
+float turnYaw = 0, turnMinDeg = TURN_MIN_DEG;   // degrees spun in the current turn
+int   clearCount = 0;
+float searchTicks = 0, searchYaw = 0;           // travel and left-arc since the wall was lost
+unsigned long stallUs = 0, backupEndUs = 0, lastRecoverUs = 0;
+bool recoverRight = true;                       // direction of the spin after backing out
 
 // ---------- Line state ----------
 enum LineState { LT_TRACK, LT_CREEP, LT_SEARCH };
@@ -196,15 +227,22 @@ uint8_t readIR() {
 }
 
 // ---------- Motors ----------
+// pwm > 0 forward, < 0 reverse, 0 = off.
 void setMotor(int in1, int in2, int en, int pwm) {
   digitalWrite(in1, pwm > 0 ? HIGH : LOW);
-  digitalWrite(in2, LOW);
-  analogWrite(en, pwm);
+  digitalWrite(in2, pwm < 0 ? HIGH : LOW);
+  analogWrite(en, abs(pwm));
 }
 
-// PWM for wheel i (0 left, 1 right) to hit targetTps.
+// PWM for wheel i (0 left, 1 right) to hit targetTps. A negative target reverses the wheel.
+// The encoder cannot tell direction, so it always measures speed as a positive number.
+int lastDir[2] = {0, 0};
 int wheelPwm(int i, float targetTps, float dt) {
-  if (targetTps <= 0) { integ[i] = 0; return 0; }
+  int dir = targetTps > 0 ? 1 : targetTps < 0 ? -1 : 0;
+  if (dir != lastDir[i]) integ[i] = 0;       // stopped or changed direction: fresh integrator
+  lastDir[i] = dir;
+  if (dir == 0) return 0;
+  targetTps = fabs(targetTps);
 
   float err = targetTps - measTps[i];
   integ[i] = constrain(integ[i] + KI_W * err * dt, -INTEG_MAX, INTEG_MAX);
@@ -213,7 +251,7 @@ int wheelPwm(int i, float targetTps, float dt) {
   if (i == 0) ff *= LEFT_SCALE;
 
   float pwm = ff + KP_W * err + integ[i];
-  return constrain((int)pwm, PWM_MIN, 255);
+  return dir * constrain((int)pwm, PWM_MIN, 255);
 }
 
 void drive(float leftTps, float rightTps, float dt) {
@@ -250,7 +288,7 @@ void exitLineMode(bool wallSeen) {
   state = FOLLOW;
   haveSide = false;
   dFilt = 0;
-  missCount = wallSeen ? 0 : LOST_LOOPS;
+  missCount = wallSeen ? 0 : NO_WALL;
   lastFront = 999;
   frontMisses = 0;
 }
@@ -271,7 +309,7 @@ void lineStep(uint8_t ir, float dt) {
 
   // Left wall showed up -> wall following takes over right away.
   float sideRaw = readCm(TRIG_SIDE, ECHO_SIDE, SIDE_TIMEOUT_US);
-  wallCount = (sideRaw >= 0 && sideRaw < WALL_MAX_CM) ? wallCount + 1 : 0;
+  wallCount = (sideRaw >= 0 && sideRaw < LINE_WALL_CM) ? wallCount + 1 : 0;
   if (wallCount >= LINE_TO_WALL_LOOPS) { exitLineMode(true); return; }
 
   if (L || M || R) {
@@ -362,6 +400,13 @@ void loop() {
   float dt = constrain((nowUs - loopUs) / 1000000.0, 0.005, 0.2);
   loopUs = nowUs;
 
+  // Encoder travel since the last loop. Used for turn angles and the search run.
+  // Both wheels count up whatever their direction, so spins and pivots add up.
+  unsigned long tL = ticksOf(true), tR = ticksOf(false);
+  float dL = (float)(tL - prevTL), dR = (float)(tR - prevTR);
+  prevTL = tL; prevTR = tR;
+  const float DEG_PER_TICK = 90.0 / TICKS_PER_90;   // pivot on one wheel: outer wheel ticks per degree
+
   // ---------- Line check: tape and no wall on the left -> line mode ----------
   // Wall wins when both are present, so the two modes don't flip back and forth.
   uint8_t ir = readIR();
@@ -401,20 +446,37 @@ void loop() {
     prevSide = sideF;
     haveSide = true;
     missCount = 0;
-  } else if (missCount < LOST_LOOPS) {
+  } else if (missCount < NO_WALL) {
     missCount++;
   }
   bool wallLost = (missCount >= LOST_LOOPS);
+  bool wallGone = (missCount >= TURN_LOST_LOOPS);   // missing long enough to trust for a turn decision
   if (wallLost) { haveSide = false; dFilt = 0; }
+
+  // Search bookkeeping: run straight first, then arc. Cleared whenever the wall is back.
+  if (!wallLost || state != FOLLOW) { searchTicks = 0; searchYaw = 0; }
+  else {
+    searchTicks += 0.5 * (dL + dR);
+    searchYaw   += (dR - dL) * DEG_PER_TICK;
+    if (searchYaw >= SEARCH_ARC_MAX_DEG) { searchTicks = 0; searchYaw = 0; }   // arc done, straight again
+  }
 
   // ---------- State change ----------
   if (state == FOLLOW && front < FRONT_TURN_CM) {
-    state = wallLost ? TURN_L : TURN_R;        // no left wall -> left, otherwise right
-  } else if (state != FOLLOW && front >= FRONT_CLEAR_CM) {
-    state = FOLLOW;
-    haveSide = false;                          // car has rotated, restart side history
-    dFilt = 0;
-    missCount = 0;
+    state = wallGone ? TURN_L : TURN_R;        // no left wall -> left, otherwise right
+    turnYaw = 0; turnMinDeg = TURN_MIN_DEG; clearCount = 0;
+  } else if (state == TURN_L || state == TURN_R) {
+    turnYaw += (dL + dR) * DEG_PER_TICK;
+    clearCount = (front >= FRONT_CLEAR_CM) ? clearCount + 1 : 0;
+    if (clearCount >= TURN_CLEAR_LOOPS && turnYaw >= turnMinDeg) {
+      state = FOLLOW;
+      haveSide = false;                        // car has rotated, restart side history
+      dFilt = 0;
+      missCount = 0;
+    }
+  } else if (state == BACKUP && (long)(micros() - backupEndUs) >= 0) {
+    state = recoverRight ? TURN_R : TURN_L;    // backed out: spin away from what we hit
+    turnYaw = 0; turnMinDeg = RECOVER_TURN_DEG; clearCount = 0;
   }
 
   // ---------- Base speed: slows as the front gets close ----------
@@ -424,15 +486,18 @@ void loop() {
   // ---------- Behaviour ----------
   float tl = speed, tr = speed, steer = 0;
 
-  if (state == TURN_L) {
+  if (state == BACKUP) {
+    tl = -BACKUP_TPS;
+    tr = -BACKUP_TPS;
+  } else if (state == TURN_L) {
     tl = TURN_TPS * TURN_INNER_FRAC;
     tr = TURN_TPS;
   } else if (state == TURN_R) {
     tl = TURN_TPS;
     tr = TURN_TPS * TURN_INNER_FRAC;
   } else if (wallLost) {
-    tl = speed * SEARCH_INNER_FRAC;            // arc left to find the wall
-    tr = speed;
+    if (searchTicks >= SEARCH_STRAIGHT_TICKS) tl = speed * SEARCH_INNER_FRAC;   // arc left to find the wall
+    // else: straight, so a short gap or notch is crossed without turning
   } else if (haveSide) {
     float err = constrain(sideF - TARGET_CM, -ERR_MAX_CM, ERR_MAX_CM);   // + = too far
     if (fabs(err) < DEADBAND_CM) err = 0;
@@ -441,12 +506,30 @@ void loop() {
     tr = max(speed + steer, 0.0f);
   }
 
+  // ---------- Wedged? Wheels commanded, nothing turning -> back out ----------
+  bool commanded = (fabs(tl) > STALL_CMD_TPS || fabs(tr) > STALL_CMD_TPS);
+  if (state != BACKUP && commanded && measTps[0] < STALL_MEAS_TPS && measTps[1] < STALL_MEAS_TPS) {
+    stallUs += (unsigned long)(dt * 1000000.0);
+    if (stallUs >= STALL_US) {
+      state = BACKUP;
+      // First recovery spins right (away from the left wall). Wedged again within RECOVER_RETRY_US
+      // means that side is blocked too, so try the other side.
+      recoverRight = (lastRecoverUs != 0 && micros() - lastRecoverUs < RECOVER_RETRY_US) ? !recoverRight : true;
+      lastRecoverUs = micros();
+      backupEndUs = micros() + BACKUP_US;
+      stallUs = 0;
+      tl = -BACKUP_TPS; tr = -BACKUP_TPS;
+    }
+  } else {
+    stallUs = 0;
+  }
+
   drive(tl, tr, dt);
 
   // ---------- Debug ----------
   if (++printCount >= 5) {
     printCount = 0;
-    Serial.print(state == TURN_L ? "TURN_L" : state == TURN_R ? "TURN_R" : wallLost ? "SEARCH" : "FOLLOW");
+    Serial.print(state == BACKUP ? "BACKUP" : state == TURN_L ? "TURN_L" : state == TURN_R ? "TURN_R" : wallLost ? "SEARCH" : "FOLLOW");
     Serial.print(" S:");  Serial.print(sideF);
     Serial.print(" dS:"); Serial.print(dFilt);
     Serial.print(" F:");  Serial.print(front);

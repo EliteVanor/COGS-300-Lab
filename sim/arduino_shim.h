@@ -16,12 +16,15 @@
 #define A2 16
 #define A3 17
 #define A4 18
+#define A5 19
 #define PC0 0
 #define PC1 1
 #define PC2 2
 #define PC3 3
 #define PC4 4
+#define PC5 5
 #define PCIE1 1
+#define F(x) x
 #define _BV(b) (1 << (b))
 #define constrain(x, a, b) ((x) < (a) ? (a) : ((x) > (b) ? (b) : (x)))
 #define ISR(vec) void isr_##vec()
@@ -40,9 +43,18 @@ long pulseIn(int pin, int state, unsigned long timeoutUs);
 inline void noInterrupts() {}
 inline void interrupts() {}
 
+// Serial output is silent unless SIM_SERIAL is set in the environment (then it goes to stdout).
 struct SerialStub {
+  bool on() const { static int e = getenv("SIM_SERIAL") ? 1 : 0; return e; }
   void begin(long) {}
-  template <class T> void print(T) {}
-  template <class T> void println(T) {}
+  void print(const char* v) { if (on()) printf("%s", v); }
+  void print(char v) { if (on()) printf("%c", v); }
+  void print(int v) { if (on()) printf("%d", v); }
+  void print(unsigned long v) { if (on()) printf("%lu", v); }
+  void print(double v) { if (on()) printf("%.2f", v); }
+  void println(const char* v) { if (on()) printf("%s\n", v); }
+  void println(int v) { if (on()) printf("%d\n", v); }
+  void println(unsigned long v) { if (on()) printf("%lu\n", v); }
+  void println(double v) { if (on()) printf("%.2f\n", v); }
 };
 extern SerialStub Serial;

@@ -202,15 +202,18 @@ const float BORDER_BACK_TPS  = 30.0;     // reverse speed after the tape was see
 const float BORDER_MARGIN_TICKS = 10.0;  // keep reversing this far after the sensors left the tape, so the next spin does not swing a corner over it
 const float BORDER_BACK_MAX_TICKS = 25.0; // never reverse further than this
 const int   BORDER_RETRIES  = 2;         // after backing off the tape the robot surveys again, this many times. Then it stops.
-// Zone = the area inside the white tape, as a polygon in cm. Frame: x along the entry heading, y to the left,
-// origin on the middle of the entrance tape. THESE NUMBERS ARE THE SIMULATION'S GUESS (octagon 170 x 200 cm):
-// measure the real tape corners and replace them. Set ZONE_FILTER to false to switch the filter off.
+// Zone = the area inside the white tape: a regular hexagon (120 degree corners). The robot arrives pointing
+// at one corner, which is the entrance, and that heading runs through the middle of the hexagon.
+// Frame: origin at the entrance corner, x along the robot's heading when it sees the tape, y to the left.
+// ZONE_R_CM is the distance from the middle of the hexagon to a corner (60 to 80 cm). Measure it.
+// Set ZONE_FILTER to false to switch the filter off.
+#define ZONE_R_CM 70.0
 const bool  ZONE_FILTER     = true;
-const int   ZONE_N          = 8;
-const float ZONE_X[ZONE_N]  = {0, 0, 45, 125, 170, 170, 125, 45};
-const float ZONE_Y[ZONE_N]  = {-50, 50, 100, 100, 50, -50, -100, -100};
+const int   ZONE_N          = 6;
+const float ZONE_X[ZONE_N]  = {0, 0.5 * ZONE_R_CM, 1.5 * ZONE_R_CM, 2.0 * ZONE_R_CM, 1.5 * ZONE_R_CM, 0.5 * ZONE_R_CM};
+const float ZONE_Y[ZONE_N]  = {0, -0.866 * ZONE_R_CM, -0.866 * ZONE_R_CM, 0, 0.866 * ZONE_R_CM, 0.866 * ZONE_R_CM};
 const float ZONE_MARGIN_CM  = 10.0;      // echoes up to this far outside the tape still count (objects touching the tape)
-const float ENTRY_Y_CM      = 0.0;       // lateral position of the robot on the entrance line (0 = middle of the mouth)
+const float ENTRY_Y_CM      = 0.0;       // lateral position of the robot when its sensors cross the entrance corner (0 = on the axis)
 const float TICK_CM     = 1.0;       // distance per encoder tick. Measure it.
 const float IR_AHEAD_CM     = 12.0;      // IR sensors, ahead of the wheel axle. Measure it.
 const float SENSOR_AHEAD_CM = 13.0;      // front ultrasonic, ahead of the wheel axle. Measure it.
@@ -239,7 +242,6 @@ unsigned long prevTL = 0, prevTR = 0;
 float turnYaw = 0, turnMinDeg = TURN_MIN_DEG;   // degrees spun in the current turn
 int   clearCount = 0;
 float searchTicks = 0, searchYaw = 0;           // travel and left-arc since the wall was lost
-float lostYaw = 0;                              // all the turning since the wall was lost, degrees left (the heading at the arena entrance, relative to the corridor)
 unsigned long stallUs = 0, backupEndUs = 0, lastRecoverUs = 0;
 bool recoverRight = true;                       // direction of the spin after backing out
 
@@ -629,15 +631,13 @@ void objectReset() {
   phase = START_IN_OBJECT ? PH_OBJECT : SKIP_LINE_SECTION ? PH_WALL : PH_LINE;
   wallTicks = 0; tapeAge = 1e9;
   objState = START_IN_OBJECT ? OB_SWEEP : OB_ENTER; objNext = OB_SWEEP;
-  maskOn = false; zoneOn = false; objX = objY = 0; borderBack = 0; borderHits = 0; lostYaw = 0; objHeading = surveyStartHeading = 0; objStallUs = 0;
+  maskOn = false; zoneOn = false; objX = objY = 0; borderBack = 0; borderHits = 0; objHeading = surveyStartHeading = 0; objStallUs = 0;
   objProgress = objTurnDone = objTurnTarget = 0;
   objDist = -1; objSinceAim = objTotal = 0; objLastF = -1; objPrint = 0;
   surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false;
   turnSign = 0; turnEndTicks = 0;
   servoDeg = SERVO_AHEAD_DEG; servoUs = 0; sweepFwd = true; sweepN = 0;
 }
-
-void beginTurn(float deg, ObjState next);
 
 void enterObjectMode() {
   phase = PH_OBJECT;
@@ -646,20 +646,11 @@ void enterObjectMode() {
   objProgress = 0;
   turnSign = 0;
   maskOn = true; objStallUs = 0;
-  // Frame: x along the corridor, the way the robot drove while it followed the left wall. The search arc after the
-  // wall ended may have turned the robot already, so it starts with that heading (lostYaw).
-  float entryYaw = constrain(lostYaw, -90.0f, 90.0f);
-  objHeading = surveyStartHeading = entryYaw;
-  // Where are we? The IR sensors crossed the entrance tape tapeAge ticks ago, so the axle is that far past it,
-  // minus the distance from the axle to the sensors. Lateral position is assumed (ENTRY_Y_CM).
-  zoneOn = ZONE_FILTER; borderBack = 0; borderHits = 0;
-  float ahead = tapeAge * TICK_CM - IR_AHEAD_CM;     // along the heading
-  objX = ahead * cos(objHeading * 0.0174533); objY = ENTRY_Y_CM + ahead * sin(objHeading * 0.0174533);
-  // Face along the corridor again before driving in: the zone frame and the entry run then match the arena.
+  // The robot arrives pointing at the entrance corner. That heading is the frame (heading 0): no turn is needed.
   objHeading = surveyStartHeading = 0;
-  setMotor(L_IN1, L_IN2, ENA, 0); setMotor(R_IN1, R_IN2, ENB, 0);
-  holdServo(STOP_SETTLE_MS);                          // stop first: the coast must not count as turning
-  beginTurn(-entryYaw, OB_ENTER);
+  // Where are we? The IR sensors crossed the tape tapeAge ticks ago and sit IR_AHEAD_CM ahead of the axle.
+  zoneOn = ZONE_FILTER; borderBack = 0; borderHits = 0;
+  objX = tapeAge * TICK_CM - IR_AHEAD_CM; objY = ENTRY_Y_CM;
   servoDeg = SERVO_AHEAD_DEG;
 }
 
@@ -938,9 +929,6 @@ void loop() {
     searchYaw   += (dR - dL) * DEG_PER_TICK;
     if (searchYaw >= SEARCH_ARC_MAX_DEG) { searchTicks = 0; searchYaw = 0; }   // arc done, straight again
   }
-
-  if (!wallLost) lostYaw = 0;
-  else if (state == FOLLOW) lostYaw += (dR - dL) * DEG_PER_TICK;
 
   // ---------- State change ----------
   if (state == FOLLOW && front < FRONT_TURN_CM) {

@@ -3,9 +3,10 @@
 // WALL MODE (unchanged from the working version)
 //   Holds TARGET_CM from the left wall, wheel speed set by encoders.
 //   FOLLOW : PD on side distance. Too far from wall -> right wheel faster (steer left).
-//   SEARCH : left wall gone -> drive straight SEARCH_STRAIGHT_TICKS (short gaps and notches are
-//            crossed without turning), then arc left. The arc is capped at SEARCH_ARC_MAX_DEG,
-//            then it goes straight again, so it can never circle forever.
+//   SEARCH : left wall gone -> drive straight SEARCH_STRAIGHT_TICKS, then arc left, so the robot turns
+//            into side openings almost at once. It turns in steps: SEARCH_ARC_MAX_DEG of arc, then
+//            SEARCH_STRAIGHT_TICKS straight, repeat. So it can never circle forever. Raise
+//            SEARCH_STRAIGHT_TICKS (about 50) to cross gaps instead of turning into them.
 //   TURN_L : front blocked and no wall on the left -> spin in place to the left.
 //   TURN_R : front blocked and wall on the left    -> spin in place to the right.
 //            The direction is decided once, when the turn starts. "No wall" means the left
@@ -97,8 +98,8 @@ const float FRONT_CLEAR_CM = 25.0;       // must read above this to leave the tu
 const float SLOW_START_CM  = 80.0;       // start slowing here
 
 // ---------- Search, turn and recovery ----------
-const float SEARCH_STRAIGHT_TICKS = 50.0;  // straight run after the wall is lost, in encoder ticks (about cm). Longer than the gaps you want to cross.
-const float SEARCH_ARC_MAX_DEG    = 150.0; // arc left at most this far, then straight again
+const float SEARCH_STRAIGHT_TICKS = 10.0;  // straight run after the wall is lost, in encoder ticks (about cm). Short = turn into openings. About 50 = cross gaps.
+const float SEARCH_ARC_MAX_DEG    = 30.0;  // arc left this far, then straight SEARCH_STRAIGHT_TICKS, repeat (stair-step arc)
 const float TURN_MIN_DEG          = 25.0;  // a turn must rotate at least this much before it can end
 const int   TURN_CLEAR_LOOPS      = 2;     // front must read clear this many loops in a row to end a turn
 const unsigned long STALL_US      = 500000;   // wheels commanded but not turning this long = wedged

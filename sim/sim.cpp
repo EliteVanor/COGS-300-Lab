@@ -60,6 +60,7 @@ struct World {
   double x0, y0, th0;
   std::function<bool(double, double)> goal;
   double timeLimit;
+  double minPass = 1.0;       // strict mode: required pass fraction
   bool survive = false;       // pass = nothing wedged for the whole run (no goal to reach)
 };
 
@@ -274,12 +275,25 @@ static World bend30(int sgn) {    // gentle 30 degree bend, +1 = left, -1 = righ
 static World bendL30() { return bend30(1); }
 static World bendR30() { return bend30(-1); }
 
+static World branch(double width) {   // side corridor off the left wall. The robot must turn into it (left-hand rule).
+  World w; w.x0 = 20; w.y0 = Y_START; w.th0 = 0; w.timeLimit = 25;
+  double x1 = 150, x2 = 150 + width;
+  wall(w, 0, 20, x1, 20); wall(w, x1, 20, x1, 300); wall(w, x2, 20, x2, 300);
+  wall(w, x2, 20, 450, 20); wall(w, 0, -20, 450, -20);
+  w.goal = [](double, double y) { return y > 100; };
+  w.minPass = 0.8;            // no look-ahead: a wide side corridor is not always entered cleanly
+  return w;
+}
+static World branch40() { return branch(40); }
+static World branch60() { return branch(60); }
+
 struct Scenario { const char* name; World (*make)(); };
 static Scenario SCEN[] = {
   {"straight corridor", straight}, {"25x20 notch in left wall", windowStep},
   {"120 deg right turn", turn120}, {"left wall gone 100 cm", gap100},
   {"left wall gone 40 cm", gap40}, {"90 deg right corner", corner90R},
   {"90 deg left corner", corner90L}, {"30 deg left bend", bendL30}, {"30 deg right bend", bendR30},
+  {"side corridor 40 (turn in)", branch40}, {"side corridor 60 (turn in)", branch60},
 };
 
 struct Result { bool goal = false, wedged = false; double t = 0, blockedMax = 0; };
@@ -359,7 +373,7 @@ int main(int argc, char** argv) {
       if (verbose && !r.goal && !(w.survive && !r.wedged)) printf("   seed %d: %s at t=%.1f\n", s, r.wedged ? "WEDGED" : "TIMEOUT", r.t);
     }
     printf("%-28s %3d/%-3d %7d %8d\n", sc.name, pass, seeds, wed, tout);
-    if (pass < seeds) failedScen++;
+    if ((double)pass / seeds < w.minPass) failedScen++;
   }
   return strict ? (failedScen ? 1 : 0) : 0;
 }

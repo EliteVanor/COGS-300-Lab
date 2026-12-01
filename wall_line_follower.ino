@@ -43,7 +43,7 @@
 //   OB_CHARGE: drive at the object. Every REAIM_TICKS stop, sweep a narrow window and correct the heading (OB_REAIM).
 //   OB_PUSH  : front reads CONTACT_CM or less (or the echo vanishes inside the blind zone): push PUSH_TICKS more.
 //   OB_BORDER: white tape (the border of the zone) under an IR sensor while charging or pushing: stop, back off the
-//              tape, done. The robot never drives out of the zone.
+//              tape, then survey again (up to BORDER_RETRIES times, then stop). The robot never drives out of the zone.
 //   OB_DONE  : stop.
 //   Zone filter: the robot dead-reckons its position from the encoders. Echoes whose hit point is outside the taped
 //   polygon (ZONE_X/ZONE_Y) plus ZONE_MARGIN_CM are ignored, so walls and objects beyond the tape are never targets.
@@ -119,7 +119,7 @@ const float FRONT_CLEAR_CM = 25.0;       // must read above this to leave the tu
 const float SLOW_START_CM  = 80.0;       // start slowing here
 
 // ---------- Search, turn and recovery ----------
-const float SEARCH_STRAIGHT_TICKS = 20.0;  // straight run between the search arcs, in encoder ticks (about cm). 0 = one continuous arc.
+const float SEARCH_STRAIGHT_TICKS = 0.0;  // straight run between the search arcs, in encoder ticks (about cm). 0 = one continuous arc.
 const bool  SEARCH_ARC_FIRST      = true;  // true: the first arc starts at once (follow the wall round the corner). false: straight SEARCH_STRAIGHT_TICKS first, as in V_2.
 const float SEARCH_ARC_MAX_DEG    = 30.0;  // arc left this far, then straight SEARCH_STRAIGHT_TICKS, repeat (stair-step arc)
 const float TURN_MIN_DEG          = 25.0;  // a turn must rotate at least this much before it can end
@@ -199,8 +199,9 @@ const float CHARGE_EXTRA_TICKS = 40.0;   // charged this much further than the o
 const float ENTRY_MASK_DEG  = 70.0;      // behind the robot's entry heading (+-this), the corridor walls are ignored ...
 const float ENTRY_MASK_CM   = 60.0;      // ... when they are closer than this. Set ENTRY_MASK_CM to 0 to switch it off.
 const float BORDER_BACK_TPS  = 30.0;     // reverse speed after the tape was seen
-const float BORDER_MARGIN_TICKS = 4.0;   // keep reversing this far after the sensors left the tape
+const float BORDER_MARGIN_TICKS = 10.0;  // keep reversing this far after the sensors left the tape, so the next spin does not swing a corner over it
 const float BORDER_BACK_MAX_TICKS = 25.0; // never reverse further than this
+const int   BORDER_RETRIES  = 2;         // after backing off the tape the robot surveys again, this many times. Then it stops.
 // Zone = the area inside the white tape, as a polygon in cm. Frame: x along the entry heading, y to the left,
 // origin on the middle of the entrance tape. THESE NUMBERS ARE THE SIMULATION'S GUESS (octagon 170 x 200 cm):
 // measure the real tape corners and replace them. Set ZONE_FILTER to false to switch the filter off.
@@ -267,6 +268,7 @@ float objHeading = 0;                     // heading relative to the entry headi
 bool  zoneOn = false;                     // zone filter active (needs the corridor entry for a known start position)
 float objX = 0, objY = 0;                 // wheel axle position in the zone frame, cm (dead reckoning)
 float borderBack = 0;                     // OB_BORDER: reverse distance so far, ticks
+int   borderHits = 0;                     // times the tape stopped a charge
 float surveyStartHeading = 0;
 unsigned long objStallUs = 0;
 float objProgress = 0;                    // travel in the current move (ticks)
@@ -627,7 +629,7 @@ void objectReset() {
   phase = START_IN_OBJECT ? PH_OBJECT : SKIP_LINE_SECTION ? PH_WALL : PH_LINE;
   wallTicks = 0; tapeAge = 1e9;
   objState = START_IN_OBJECT ? OB_SWEEP : OB_ENTER; objNext = OB_SWEEP;
-  maskOn = false; zoneOn = false; objX = objY = 0; borderBack = 0; lostYaw = 0; objHeading = surveyStartHeading = 0; objStallUs = 0;
+  maskOn = false; zoneOn = false; objX = objY = 0; borderBack = 0; borderHits = 0; lostYaw = 0; objHeading = surveyStartHeading = 0; objStallUs = 0;
   objProgress = objTurnDone = objTurnTarget = 0;
   objDist = -1; objSinceAim = objTotal = 0; objLastF = -1; objPrint = 0;
   surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false;
@@ -650,7 +652,7 @@ void enterObjectMode() {
   objHeading = surveyStartHeading = entryYaw;
   // Where are we? The IR sensors crossed the entrance tape tapeAge ticks ago, so the axle is that far past it,
   // minus the distance from the axle to the sensors. Lateral position is assumed (ENTRY_Y_CM).
-  zoneOn = ZONE_FILTER; borderBack = 0;
+  zoneOn = ZONE_FILTER; borderBack = 0; borderHits = 0;
   float ahead = tapeAge * TICK_CM - IR_AHEAD_CM;     // along the heading
   objX = ahead * cos(objHeading * 0.0174533); objY = ENTRY_Y_CM + ahead * sin(objHeading * 0.0174533);
   // Face along the corridor again before driving in: the zone frame and the entry run then match the arena.
@@ -743,7 +745,7 @@ void objectStep(float dt, float dL, float dR, uint8_t ir) {
         turnEndTicks = ticksOf(true) + ticksOf(false);
         turnSign = objTurnTarget > 0 ? 1 : -1;
         objState = objNext;
-        if (objState == OB_CHARGE) { objProgress = 0; objLastF = -1; readIR(); }   // tape crossed during the spin does not count
+        if (objState == OB_CHARGE) { objProgress = 0; objLastF = -1; readIR(); turnSign = 0; }   // tape crossed during the spin does not count. The charge is not part of any survey spin.
         return;
       }
       float s = constrain(fabs(objTurnTarget) - objTurnDone, OBJ_TURN_MIN_TPS, OBJ_TURN_TPS);   // slow down for the last 35 deg
@@ -798,7 +800,11 @@ void objectStep(float dt, float dL, float dR, uint8_t ir) {
       objProgress = ir ? 0.0f : objProgress + travel;
       movePose(-travel);
       tl = tr = -BORDER_BACK_TPS;
-      if (objProgress >= BORDER_MARGIN_TICKS || borderBack >= BORDER_BACK_MAX_TICKS) { objState = OB_DONE; tl = tr = 0; }
+      if (objProgress >= BORDER_MARGIN_TICKS || borderBack >= BORDER_BACK_MAX_TICKS) {
+        tl = tr = 0;
+        if (++borderHits > BORDER_RETRIES) objState = OB_DONE;                  // the same target keeps leading to the tape: stop
+        else { objState = OB_SWEEP; surveyIdx = 0; surveyYaw = 0; surveyBest.ok = false; turnSign = 0; }   // survey again from here
+      }
       break;
 
     case OB_DONE:

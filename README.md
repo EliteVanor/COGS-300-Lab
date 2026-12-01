@@ -25,7 +25,7 @@ Measure your robot and edit the constants at the top of that file.
 
 ## Wall mode behaviour (V_1)
 
-- Left wall lost (V_3): arc left at once (`SEARCH_ARC_FIRST = true`), `SEARCH_ARC_MAX_DEG` (30) of arc, then `SEARCH_STRAIGHT_TICKS` (20) straight, repeat. The robot follows the wall round a corner right away and never circles forever. The price: it also turns into every gap or notch in the wall instead of crossing it. To cross gaps again, set `SEARCH_ARC_FIRST = false` (V_2 behaviour: straight first) and `SEARCH_STRAIGHT_TICKS` to about 50.
+- Left wall lost (V_3): arc left at once (`SEARCH_ARC_FIRST = true`), `SEARCH_STRAIGHT_TICKS` is 0, so the arc is continuous until the wall is seen again (as requested, to be fine tuned later). In the sim this costs reliability: notch 70 of 100, 40 cm pocket and side corridors 94 to 96 of 100. Set `SEARCH_STRAIGHT_TICKS` to 20 for the stair-step version (`SEARCH_ARC_MAX_DEG` (30) of arc, then 20 straight, repeat): it passes about 99 to 100 percent and cannot circle forever. The price: it also turns into every gap or notch in the wall instead of crossing it. To cross gaps again, set `SEARCH_ARC_FIRST = false` (V_2 behaviour: straight first) and `SEARCH_STRAIGHT_TICKS` to about 50.
 - Front blocked: spin in place (not a pivot on one wheel). The turn ends after `TURN_MIN_DEG` and 2 clear front readings.
 - Wedged (wheels commanded, not turning for `STALL_US`): back up, spin, carry on.
 - A left reading beyond `WALL_MAX_CM` (24) is "no wall".
@@ -45,7 +45,7 @@ Object mode, in order:
 3. `OB_TURN`: spin in place (encoder ticks, the short way) to face the target. The spin slows down near the end, and the coast after it is measured and counted.
 4. `OB_CHARGE`: drive at the target. Every `REAIM_TICKS` stop, sweep +-25 degrees and correct the heading (`OB_REAIM`). Target lost: new survey.
 5. `OB_PUSH`: front reads 3 cm or less (or the echo vanishes inside the blind zone): push `PUSH_TICKS` more. Wheels stalled for 0.6 s counts as done too.
-6. `OB_BORDER` (V_3): white tape under any IR sensor while charging or pushing means the border of the zone. The robot stops, reverses until the sensors are off the tape plus `BORDER_MARGIN_TICKS` (4), and finishes. It never drives out of the zone on purpose.
+6. `OB_BORDER` (V_3): white tape under any IR sensor while charging or pushing means the border of the zone. The robot stops, reverses until the sensors are off the tape plus `BORDER_MARGIN_TICKS` (10), then surveys again. After `BORDER_RETRIES` (2) repeats it stops. It never drives out of the zone on purpose.
 7. `OB_DONE`: stop.
 
 ### Zone filter (V_3)

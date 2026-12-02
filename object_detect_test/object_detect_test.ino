@@ -65,7 +65,7 @@ const float TICKS_PER_90    = 30.0;      // outer-wheel ticks for a 90 degree pi
 const float PIVOT_TPS       = 35.0;      // outer wheel speed while pivoting (inner stopped)
 const float APPROACH_TPS    = 40.0;      // speed towards the object
 const float SEARCH_TPS      = 40.0;      // speed for the straight run when nothing is found
-const float TICKS_PER_CM    = 1.0;       // straight travel. Guess: measure it (ticks per cm of floor).
+const float TICKS_PER_CM    = 1.4;       // straight travel: 10 ticks = 7 cm on the car, so 1.4 ticks per cm.
 const float WHEEL_REV_TICKS = 20.0;      // ticks per wheel turn (encoder slots). Measure it.
 const float NO_OBJECT_REVS  = 1.5;       // straight run when the scan finds nothing
 const float APPROACH_MARGIN_CM = 20.0;   // give up (scan again) after the distance + this
@@ -293,13 +293,19 @@ const int R_DONE = 0, R_TAPE = 1, R_BUMP = 2;
 int driveStraight(float tps, unsigned long maxTicks, bool lookFront, uint8_t* mask) {
   unsigned long start = avgTicks();
   bool armed = false;               // tape counts only after the sensors have been off it once
-  int contact = 0;
+  int contact = 0, dbgN = 0;
   float lastF = 999;
   readIR();                          // flush the latch
   loopUs = micros();
   while (avgTicks() - start < maxTicks) {
     float dt = step();
     uint8_t ir = readIR();
+    if (++dbgN >= 5) {   // [DBG-4a1] drive log, remove when done
+      dbgN = 0;
+      Serial.print("[DBG-4a1] IR(LMR):"); Serial.print((ir >> IR_L_BIT) & 1); Serial.print((ir >> IR_M_BIT) & 1);
+      Serial.print((ir >> IR_R_BIT) & 1); Serial.print(" armed:"); Serial.print(armed ? 1 : 0);
+      Serial.print(" ticks:"); Serial.print(avgTicks() - start); Serial.print("/"); Serial.println(maxTicks);
+    }
     if (!ir) armed = true;
     else if (armed) { stopMotors(); *mask = ir; Serial.println("TAPE"); return R_TAPE; }
 

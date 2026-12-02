@@ -285,11 +285,12 @@ void pivot(float leftDeg) {
   holdServo(100);
 }
 
-enum Result { R_DONE, R_TAPE, R_BUMP };
+// Plain ints, not an enum: the Arduino IDE puts auto-made function prototypes above any enum.
+const int R_DONE = 0, R_TAPE = 1, R_BUMP = 2;
 
 // Drive straight for maxTicks (average of both wheels).
 // Stops on tape (R_TAPE, mask = sensors that saw it) or, with lookFront, on contact (R_BUMP).
-Result driveStraight(float tps, unsigned long maxTicks, bool lookFront, uint8_t* mask) {
+int driveStraight(float tps, unsigned long maxTicks, bool lookFront, uint8_t* mask) {
   unsigned long start = avgTicks();
   bool armed = false;               // tape counts only after the sensors have been off it once
   int contact = 0;
@@ -350,14 +351,14 @@ void loop() {
 
   if (!pickBiggest(&aim, &dist)) {
     // Nothing in range: move a little and look again.
-    Result r = driveStraight(SEARCH_TPS, (unsigned long)(NO_OBJECT_REVS * WHEEL_REV_TICKS), false, &mask);
+    int r = driveStraight(SEARCH_TPS, (unsigned long)(NO_OBJECT_REVS * WHEEL_REV_TICKS), false, &mask);
     if (r == R_TAPE) tapeTurn(mask);
     return;
   }
 
   pivot(aim);
   unsigned long maxTicks = (unsigned long)((dist + APPROACH_MARGIN_CM) * TICKS_PER_CM);
-  Result r = driveStraight(APPROACH_TPS, maxTicks, true, &mask);
+  int r = driveStraight(APPROACH_TPS, maxTicks, true, &mask);
 
   if (r == R_BUMP) {
     driveStraight(APPROACH_TPS, PUSH_TICKS, false, &mask);   // push through the contact

@@ -8,7 +8,7 @@
 //   1. The sensor points straight ahead at angle 0. If not, the servo horn is mounted off centre.
 //   2. + really is left. If the sensor moves right, swap SERVO_MIN_US and SERVO_MAX_US.
 //   3. Put a box in front. Note the angle range where it shows a distance. The span minus the box's
-//      angular size is the beam width: put it in CONE_DEG in wall_line_follower.ino.
+//      angular size is the beam width: put it in CONE_DEG in wall_line_follower/wall_line_follower.ino.
 //   4. Put the 28 cm object, then the small ones, at 40 and 70 cm. Note the width numbers
 //      the main sketch would compute. Tune OBJ_MIN_WIDTH_CM / OBJ_MAX_WIDTH_CM from this.
 //

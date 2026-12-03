@@ -106,7 +106,7 @@ static void isrCall();
 #define IS_BACKUP (state == BACKUP)
 #endif
 #ifndef SKETCH_PATH
-#define SKETCH_PATH "../wall_line_follower.ino"
+#define SKETCH_PATH "../wall_line_follower/wall_line_follower.ino"
 #endif
 #include SKETCH_PATH
 static void isrCall() { inIsr = true; isr_PCINT1_vect(); inIsr = false; }
